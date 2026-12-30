@@ -174,7 +174,8 @@ public final class ProotRunner {
      */
     public static Process startWeb(Context ctx, int port) throws IOException {
         List<String> inner = new ArrayList<>();
-        inner.add("dsh");
+        String dshBin = NodeRuntime.dshBin(rootfsDir(ctx));
+        inner.add(dshBin != null ? dshBin : "dsh");
         inner.add("web");
         inner.add("--host");
         inner.add("127.0.0.1");
@@ -211,18 +212,25 @@ public final class ProotRunner {
      * 只监听 127.0.0.1：本机终端（Termux 等）直连；电脑走 adb forward。
      * host keys、/run/sshd 与 root 密码在每次启动时确保/同步（幂等）。
      */
+    public static boolean hasSshd(File rootfs) {
+        return new File(rootfs, "usr/sbin/sshd").isFile()
+                || new File(rootfs, "sbin/sshd").isFile()
+                || new File(rootfs, "usr/local/sbin/sshd").isFile();
+    }
+
     public static Process startSshd(Context ctx, int port, File logFile) throws IOException {
         String pw = Prefs.of(ctx).getSshPassword();
+        File rootfs = rootfsDir(ctx);
+        DistroSpec distro = DistroSpec.forId(DistroSpec.detectInstalledId(rootfs));
         List<String> inner = new ArrayList<>();
         inner.add("/bin/sh");
         inner.add("-c");
-        // 普通用户 dsh（home=/home/dsh）：root 登录 shell 的 PATH 不带 node/npm，
-        // 日常操作应用 dsh 用户；/etc/profile.d 给所有登录 shell 补 node 路径。
-        inner.add("mkdir -p /run/sshd && ssh-keygen -A >/dev/null 2>&1; "
-                + "id dsh >/dev/null 2>&1 || useradd -d /home/dsh -s /bin/bash dsh; "
+        // 普通用户 dsh（home=/home/dsh）：Alpine 用 busybox adduser，其余用 useradd。
+        inner.add("mkdir -p /run/sshd /etc/profile.d && ssh-keygen -A >/dev/null 2>&1; "
+                + "id dsh >/dev/null 2>&1 || " + distro.getUserAddCommand() + "; "
                 + "echo 'dsh:" + pw + "' | chpasswd && echo 'root:" + pw + "' | chpasswd && "
-                + "printf 'export PATH=/opt/node/bin:$PATH\\n' > /etc/profile.d/dsh-node.sh && "
-                + "exec /usr/sbin/sshd -D -e"
+                + "printf 'export PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin:$PATH\\n' > /etc/profile.d/dsh-node.sh && "
+                + "SSHD=$(command -v sshd || echo /usr/sbin/sshd); exec \"$SSHD\" -D -e"
                 + " -o ListenAddress=127.0.0.1:" + port
                 + " -o PermitRootLogin=yes -o PasswordAuthentication=yes");
         return exec(ctx, inner, logFile);

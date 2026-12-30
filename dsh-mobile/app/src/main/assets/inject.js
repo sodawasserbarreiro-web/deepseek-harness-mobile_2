@@ -1,4 +1,4 @@
-/* dsh-mobile 注入脚本：处理 SPA 重渲染与软键盘。
+/* dsh-mobile 注入脚本：处理 SPA 重渲染、侧栏抽屉与输入座适配。
    幂等：重复执行不会叠加副作用。 */
 (function () {
   'use strict';
@@ -6,8 +6,7 @@
   window.__dshMobileInjected = true;
 
   // 老 WebView（Chrome < 116，Android 12 及以下的系统 WebView 常见）
-  // 没有 AbortSignal.any/timeout，dsh 的工作区选择器等会直接抛
-  // "AbortSignal.any is not a function"（issue #2/#4）。补最小实现。
+  // 没有 AbortSignal.any/timeout（issue #2/#4）。补最小实现。
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any !== 'function') {
     AbortSignal.any = function (signals) {
       var ctrl = new AbortController();
@@ -33,7 +32,13 @@
     };
   }
 
-  // SPA 路由切换 / 主题切换后确保 viewport 不被改回桌面宽度
+  // 与上游 SIDEBAR_DRAWER_BREAKPOINT（columns.ts: <768 进入 drawer）及
+  // mobile.css 的 @media (max-width: 768px) 对齐的唯一断点。
+  var MOBILE_MAX_WIDTH = 768;
+  function isMobileLayout() {
+    return window.innerWidth <= MOBILE_MAX_WIDTH;
+  }
+
   function ensureViewport() {
     var v = document.querySelector('meta[name=viewport]');
     var want = 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content';
@@ -42,188 +47,166 @@
     }
   }
 
-  // 详情面板三态门控：
-  //  - 有实质内容 → .dsh-mobile-open，全屏覆盖层
-  //  - 只有占位文案（"Click a tool row..."）→ .dsh-mobile-empty，整体隐藏。
-  //    否则它会在 grid 里常驻占掉大半宽度，把消息流挤成窄条、文本逐词换行，
-  //    卡片全被拉成一屏高——"看不到对话消息"的另一半根因。
-  // dsh 0.1.5 把列从 _detailsCol 改名为 _rightbarCol，并加了稳定的
-  // data-rightbar-col 属性；优先用属性，类名兜底，避免哈希改名再次失效。
+  // 右栏三态门控：有实质内容 → 全屏覆盖层；占位/空内容或上游已收起 → 隐藏。
   function updateDetailsCol() {
-    var mobile = window.innerWidth <= 700;
+    var mobile = isMobileLayout();
     var cols = document.querySelectorAll('div[data-rightbar-col], div[class*="_rightbarCol"]');
     for (var i = 0; i < cols.length; i++) {
       var dc = cols[i];
       var text = (dc.innerText || '').trim();
       var placeholder = /click a tool row/i.test(text) || text.length < 30;
       var has = !placeholder && (text.length > 150 ||
-        !!dc.querySelector('pre, code, table, img, video, canvas, textarea, [class*="_code"], [class*="_terminal"]'));
-      // 上游把右栏收进 0px 轨道时帧上带 data-rightbar-collapsed：此时列内可能
-      // 仍留着实质内容，不能据此弹全屏（会平白盖住对话）——交给上游保持隐藏。
+        !!dc.querySelector('pre, code, table, img, video, canvas, textarea'));
       var upstreamCollapsed = !!dc.closest('[data-rightbar-collapsed]');
       dc.classList.toggle('dsh-mobile-open', mobile && has && !upstreamCollapsed);
       dc.classList.toggle('dsh-mobile-empty', mobile && (!has || upstreamCollapsed));
     }
   }
 
-  // 统一找 dsh 侧栏开关：优先按类名片段（_toggle），aria-label 文案做兜底
-  // （dsh 更新或语言切换后 aria-label 可能变，类名更稳）。
-  function findSidebarToggle() {
-    return document.querySelector('div[class*="_sidebarCol"] button[class*="_toggle"]') ||
-      document.querySelector('div[class*="_sidebarCol"] button[aria-label*="sidebar" i]') ||
-      document.querySelector('div[class*="_sidebarCol"] button[class*="_iconButton"]');
+  // ---------- 侧栏抽屉（0.4.0 原生 data-sidebar-drawer 机制） ----------
+  // 上游根节点 .frame 在视口 <768 时自带 data-sidebar-drawer，展开/收起由根节点
+  // data-sidebar-collapsed（收起才存在）驱动，滑入滑出动画、inert、遮罩均由上游负责。
+  // 这里只清理历史版本残留，并通过幂等 syncDrawer(wantOpen) 在目标状态不一致时
+  // 点一次上游开关；绝不自建遮罩、绝不定时盲翻。
+  var LEGACY_BODY_CLASSES = ['dsh-mobile-drawer', 'dsh-mobile-drawer-closing', 'dsh-mobile-drawer-preopen'];
+  function cleanupLegacyDrawer() {
+    if (document.body) {
+      for (var i = 0; i < LEGACY_BODY_CLASSES.length; i++) {
+        if (document.body.classList.contains(LEGACY_BODY_CLASSES[i])) {
+          document.body.classList.remove(LEGACY_BODY_CLASSES[i]);
+        }
+      }
+    }
+    var staleMask = document.getElementById('dsh-mobile-drawer-mask');
+    if (staleMask && staleMask.parentNode) staleMask.parentNode.removeChild(staleMask);
   }
 
-  // dsh 侧栏的真实内部状态（收起时内层根节点带 _collapsed 类）。
-  // 绝不能看宽度（收起态被我们的 CSS display:none，宽度恒 0），
-  // 也不能看 body 的 dsh-mobile-drawer 类——那是我们派生的，有 300ms 防抖滞后，
-  // 据此二次翻转 toggle 会在真机慢渲染下把刚打开的瞬间又关掉（"按钮点不了"）。
+  function findSidebarCol() {
+    return document.querySelector('div[class*="_sidebarCol"]');
+  }
+  function findFrame() {
+    var f = document.querySelector('div[data-sidebar-drawer]');
+    if (f) return f;
+    var col = findSidebarCol();
+    if (col && col.parentElement) return col.parentElement;
+    var rb = document.querySelector('div[data-rightbar-col]');
+    return rb && rb.parentElement ? rb.parentElement : null;
+  }
   function sidebarIsOpen() {
-    var col = document.querySelector('div[class*="_sidebarCol"]');
-    if (!col) return false;
-    return !col.querySelector(':scope > [class*="_collapsed"]');
-  }
-  // 用户意图时间戳：主动打开（lastOpenIntent）取消正在进行的强制收起，
-  // 主动收起（lastCloseIntent）阻止打开的延迟补开——两路异步操作不再互相打架
-  // （旧行为：点会话行后的 6 秒强制收起窗内再点汉堡，抽屉被反复开了又关，
-  //  看着像"触控失灵/闪跳"）。
-  var lastOpenIntent = 0;
-  var lastCloseIntent = 0;
-  // 仅在确认当前是收起态时才点 toggle 展开；展开失败（点击没生效）最多补一次。
-  function openSidebar(attemptsLeft) {
-    lastOpenIntent = Date.now();
-    if (sidebarIsOpen()) { updateSidebarDrawer(); return; }
-    var t = findSidebarToggle();
-    if (t) t.click();
-    setTimeout(function () {
-      updateSidebarDrawer();
-      // 700ms 内用户主动收过（点遮罩/选会话）就不再补开
-      if (!sidebarIsOpen() && attemptsLeft > 0 && Date.now() - lastCloseIntent > 900) openSidebar(attemptsLeft - 1);
-    }, 700);
-  }
-  // 仅在确认当前是展开态时才点 toggle 收起。收起分两步：先把抽屉滑出屏幕
-  // （CSS 过渡），动画结束才点 dsh 的 toggle 真正收起侧栏。反过来做（先点
-  // toggle）会让 dsh 立刻把侧栏内容重排成图标栏、而面板还在屏幕上，用户看到的
-  // 就是"内容先塌成图标、面板再整块消失"的碎裂动画。
-  var DRAWER_ANIM_MS = 200;
-  var closing = false;
-  function closeSidebar() {
-    if (!sidebarIsOpen()) { updateSidebarDrawer(); return; }
-    lastCloseIntent = Date.now();
-    if (closing) return;
-    closing = true;
-    document.body.classList.add('dsh-mobile-drawer-closing');
-    var panel = document.querySelector('div[class*="_sidebarCol"]');
-    var settled = false;
-    var startedAt = Date.now();
-    var settle = function () {
-      if (settled) return;
-      // 只认「真的滑完了」的那次过渡：面板从 display:none 切回来的同一帧、
-      // 或遮罩 opacity 的过渡事件都会在几毫秒内到达，提前点 toggle 就又变成
-      // 「内容先塌成图标、面板再消失」的碎裂动画（正好是 #15 的现象，且在慢
-      // 设备/首帧竞争下偶发）。所以要求：事件属于面板自身、属性是 transform、
-      // 且距开始至少半程。
-      if (Date.now() - startedAt < DRAWER_ANIM_MS * 0.5) return;
-      settled = true;
-      if (panel) panel.removeEventListener('transitionend', onPanelTransitionEnd);
-      var t = findSidebarToggle();
-      if (t) t.click();
-      // 等 dsh 的收起态落地后再撤退出态：此时它已收起，派生类一并去掉、面板切回
-      // display:none。提前撤会让面板又滑回屏幕，闪一下"内容已塌成图标"的面板。
-      setTimeout(function () {
-        closing = false;
-        document.body.classList.remove('dsh-mobile-drawer-closing');
-        updateSidebarDrawer();
-      }, 320);
-    };
-    // 只看面板的 transform：别的目标/属性（遮罩 opacity、内部图标的过渡）冒泡
-    // 上来会把收起提前触发。
-    var onPanelTransitionEnd = function (ev) {
-      if (ev.target === panel && ev.propertyName === 'transform') settle();
-    };
-    if (panel) panel.addEventListener('transitionend', onPanelTransitionEnd);
-    // 兜底：过渡被取消 / 浏览器根本没发事件时，按动画时长自己收尾。
-    setTimeout(settle, DRAWER_ANIM_MS + 120);
-  }
-  // 在时间窗内持续强制收起：dsh 导航后会按持久化状态把侧栏重新展开，
-  // 且展开可能发生在导航结束后 1~2 秒（真机更慢），点一次 toggle 可能白收。
-  // 窗内每 400ms 检查一次，只在确认展开态时才点 toggle（绝不盲翻）。
-  // 窗内用户主动打开（lastOpenIntent 晚于窗口起点）立即让路。
-  function enforceClosed(until, start) {
-    if (start === undefined) start = Date.now();
-    if (Date.now() > until) return;
-    if (lastOpenIntent > start) return;
-    closeSidebar();
-    setTimeout(function () { enforceClosed(until, start); }, 400);
+    var frame = findFrame();
+    return !!frame && !frame.hasAttribute('data-sidebar-collapsed');
   }
 
-  // 左上角悬浮按钮：rail 不常驻，点它呼出侧栏抽屉（即触发 dsh 自带的 toggle）
+  function usableButton(btn) {
+    return !!(btn && !btn.disabled && !btn.closest('[inert]'));
+  }
+  function pickSidebarButton(col) {
+    if (!col) return null;
+    return col.querySelector('button[data-sidebar-toggle]')
+      || col.querySelector('button[class*="_toggle"]')
+      || col.querySelector('button[aria-label*="sidebar" i]')
+      || col.querySelector('button[class*="_iconButton"]');
+  }
+  function findOpenToggle() {
+    var leading = document.querySelector('[data-shell-leading]');
+    if (leading && !leading.hasAttribute('inert')) {
+      var b = leading.querySelector('button[data-sidebar-opener]') || leading.querySelector('button');
+      if (usableButton(b)) return b;
+    }
+    var t = pickSidebarButton(findSidebarCol());
+    return usableButton(t) ? t : null;
+  }
+  function findCloseToggle() {
+    var t = pickSidebarButton(findSidebarCol());
+    if (usableButton(t)) return t;
+    return findOpenToggle();
+  }
+
+  var lastToggleAt = 0;
+  var lastToggleDir = null;
+  var lastManualOpenAt = 0;
+  function syncDrawer(wantOpen) {
+    cleanupLegacyDrawer();
+    var frame = findFrame();
+    if (!frame) return false;
+    if (wantOpen && !isMobileLayout()) return false;
+    var isOpen = !frame.hasAttribute('data-sidebar-collapsed');
+    if (isOpen === wantOpen) return true;
+    var now = Date.now();
+    // 同方向 350ms 内不重复点；反方向也留 120ms 给 React 属性提交时间。
+    if (lastToggleDir === wantOpen && now - lastToggleAt < 350) return false;
+    if (now - lastToggleAt < 120) return false;
+    var btn = wantOpen ? findOpenToggle() : findCloseToggle();
+    if (!btn) return false;
+    lastToggleAt = now;
+    lastToggleDir = wantOpen;
+    btn.click();
+    return true;
+  }
+
+  // #dsh-mobile-railbtn 兜底悬浮按钮：仅在窄屏、抽屉收起、且上游 [data-shell-leading]
+  // 没有可见开关按钮时显示；有原生开关时直接复用原生按钮，绝不与 leadingSeat 重叠。
   var railBtn = null;
+  function findVisibleLeadingButton() {
+    var leading = document.querySelector('[data-shell-leading]');
+    if (!leading || leading.hasAttribute('inert')) return null;
+    var btns = leading.querySelectorAll('button');
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (b.disabled) continue;
+      var r = b.getBoundingClientRect();
+      var cs = window.getComputedStyle(b);
+      if (r.width >= 16 && r.height >= 16 && cs.display !== 'none' && cs.visibility !== 'hidden') return b;
+    }
+    return null;
+  }
   function ensureRailBtn() {
     if (railBtn && railBtn.isConnected) return railBtn;
     railBtn = document.getElementById('dsh-mobile-railbtn');
     if (!railBtn) {
       railBtn = document.createElement('button');
       railBtn.id = 'dsh-mobile-railbtn';
+      railBtn.type = 'button';
       railBtn.setAttribute('aria-label', 'Open sidebar');
       railBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>';
-      railBtn.addEventListener('click', function () { openSidebar(2); });
+      railBtn.addEventListener('click', function () {
+        startupAutoClose = false;
+        lastManualOpenAt = Date.now();
+        syncDrawer(true);
+      });
       document.body.appendChild(railBtn);
     }
     return railBtn;
   }
-
-  // 侧栏抽屉化：手机上侧栏展开（宽度 >100px）时不应挤压会话区，
-  // 改为覆盖式抽屉 + 遮罩，点遮罩收起（点自带 toggle 按钮）。
-  var maskEl = null;
-  function ensureMask() {
-    if (maskEl && maskEl.isConnected) return maskEl;
-    maskEl = document.getElementById('dsh-mobile-drawer-mask');
-    if (!maskEl) {
-      maskEl = document.createElement('div');
-      maskEl.id = 'dsh-mobile-drawer-mask';
-      maskEl.addEventListener('click', function () { closeSidebar(); });
-      document.body.appendChild(maskEl);
-    }
-    return maskEl;
-  }
-  function updateSidebarDrawer() {
-    if (window.innerWidth > 700) {
-      document.body.classList.remove('dsh-mobile-drawer');
-      return;
-    }
-    // 退出动画期间派生类由 closeSidebar 掌管，观察器不要抢先撤掉（否则面板瞬消失）
-    if (closing) return;
-    var col = document.querySelector('div[class*="_sidebarCol"]');
-    var open = false;
-    if (col) {
-      // 收起态 sidebarCol 被我们的 CSS display:none（宽度 0），不能看宽度；
-      // dsh 收起时内层根节点带 _collapsed 类，以此为准。
-      open = !col.querySelector(':scope > [class*="_collapsed"]');
-    }
-    var wasOpen = document.body.classList.contains('dsh-mobile-drawer');
-    document.body.classList.toggle('dsh-mobile-drawer', open);
-    if (open) {
-      ensureMask();
-      // 滑入：同一帧带上"屏幕外"初态（此时该元素还没有过渡起点，不会先闪一下），
-      // 下一帧撤掉初态，CSS 过渡把面板推进来。
-      if (!wasOpen) {
-        document.body.classList.add('dsh-mobile-drawer-preopen');
-        requestAnimationFrame(function () {
-          requestAnimationFrame(function () {
-            document.body.classList.remove('dsh-mobile-drawer-preopen');
-          });
-        });
-      }
-    }
-    if (window.innerWidth <= 700) ensureRailBtn();
+  function updateRailBtn() {
+    var frame = findFrame();
+    var show = isMobileLayout() && !!frame && !sidebarIsOpen() && !findVisibleLeadingButton();
+    if (!show && !railBtn && !document.getElementById('dsh-mobile-railbtn')) return;
+    var btn = ensureRailBtn();
+    btn.classList.toggle('dsh-mobile-railbtn-visible', show);
+    btn.setAttribute('aria-hidden', show ? 'false' : 'true');
   }
 
-  // token/耗时统计条打标（类名是构建哈希，按文本识别）：
-  //  - 输入座汇总条："1 turns · 1 steps | LLM … | TTFT avg … tok/s"
-  //  - 消息内计时行："04:37 · Ran for 12s · TTFT 1s · 169 tok/s"（_timeEnd）
-  // 两种都是一行 nowrap，窄屏直接溢出屏幕右缘（右缘吊一截 "k/s"）。
-  // 段间的 "|" 分隔符一并打标——折行后行尾会吊着孤立的 "|"，很割裂，CSS 隐藏。
+  function syncDrawerChrome() {
+    cleanupLegacyDrawer();
+    updateRailBtn();
+  }
+
+  // 冷启动持久化恢复的展开态：仅在 300~1500ms 内最多温和收起 2 次；
+  // 用户一旦主动操作过开关/遮罩即取消自动收起。
+  var startupAutoClose = true;
+  var startupTries = 0;
+  function gentleStartupClose() {
+    if (!startupAutoClose || startupTries >= 2 || !isMobileLayout()) return;
+    var frame = findFrame();
+    if (!frame || !frame.hasAttribute('data-sidebar-drawer')) return;
+    if (sidebarIsOpen()) {
+      startupTries++;
+      syncDrawer(false);
+    }
+  }
+
+  // token/耗时统计条打标（类名是构建哈希，按文本识别最内层元素）
   function tagStatsBar() {
     var els = document.querySelectorAll('div, span');
     var cand = [];
@@ -237,8 +220,6 @@
       var msgStats = t.length < 80 && /Ran for|TTFT/.test(t) && /tok\/s/.test(t);
       if (composerStats || msgStats) cand.push(el);
     }
-    // 只打标最内层匹配者：外层容器（整条消息气泡）只是"包含"统计文本，
-    // 打标会让它内部所有 span 变 inline-block nowrap，破坏正文排版。
     for (var c = 0; c < cand.length; c++) {
       var innermost = true;
       for (var d = 0; d < cand.length; d++) {
@@ -257,16 +238,11 @@
     }
   }
 
-  // 弹层水平钳位：dsh 桌面定位的弹层（菜单/气泡，如模型选择器 right:0 对齐
-  // 触发器右缘）在手机窄屏会整层被裁出左右边缘。超界时改写 left/right 拉回屏内；
-  // dsh 重渲染会重置内联定位，下次超界再钳，不累积。
+  // 弹层水平钳位：菜单/列表/tooltip 超界时拉回屏内。
   function clampPopovers() {
-    if (window.innerWidth > 700) return;
+    if (!isMobileLayout()) return;
     var vw = window.innerWidth;
-    // 注：_popover/_floating 类名在 rc.6/rc.7 DOM 中不存在（issue #5），
-    // tooltip 气泡用 [role="tooltip"] 匹配而非类名
-    var els = document.querySelectorAll(
-      'div[class*="_menu"], div[class*="_dropdown"], [role="tooltip"]');
+    var els = document.querySelectorAll('div[class*="_menu"], [role="menu"], [role="listbox"], [role="tooltip"]');
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       var cs = window.getComputedStyle(el);
@@ -284,12 +260,7 @@
     }
   }
 
-  // Tooltip 自动消失：dsh 的 Tooltip 组件靠 mouseenter/focus 弹出、
-  // mouseleave/blur 才消失——触屏点按会合成 mouseenter/focus 把气泡弹出来，
-  // 但要再点一下别处才消失（Bash 行上黏住"命令"黑块、统计条弹出全文本
-  // 大黑框盖住输入区）。气泡允许弹出，但出现 2.5 秒后自动隐藏。
-  // 只加内联 display:none、不删 DOM 节点：节点由 React 在 anchor
-  // mouseleave/blur 时自行卸载，删节点会和 React 渲染脱同步。
+  // Tooltip 2.5 秒自动隐藏（只改内联 display，不删 React 节点）。
   var TIP_AUTOHIDE_MS = 2500;
   function armTooltipAutohide() {
     var tips = document.querySelectorAll('[role="tooltip"]:not([data-dsh-tip-armed])');
@@ -304,29 +275,53 @@
     }
   }
 
-  // 消息流底部补偿 = 输入座实际高度 + 16px 间隙。输入座由 mobile.css
-  // 钉成 fixed 贴视口底；独立 style 给滚动区设置等量 margin-bottom，
-  // 直接缩短它的可见盒子。规则不写在 React 管理的节点上，避免重渲染抹掉；
-  // 测量只取座高度，不取会随补偿移动的位置，避免形成反馈回路。
-  // composer 汇总统计条（"N turns · N steps | LLM …"，tagStatsBar 打的
-  // .dsh-mobile-stats 且不在消息 _flowItem 里）在部分 dsh 版本里不在
-  // _composerSeat 内部，而是座下方文档流中的独立节点——座改 fixed 后它
-  // 会被座盖住或落到视口外（真机截图：统计行贴屏幕底边被裁一半）。
-  // 把它钉到视口最底（CSS .dsh-mobile-composer-stats），座的 bottom 上移
-  // 条高。返回条高（在座内/不存在时返回 0）。测量只取"高度"，稳定无反馈。
+  // ---------- 输入座（0.4.0 sticky / hero / settling） ----------
+  // 0.4.0 active 阶段上游 .composerSeat 本身在滚动流末尾 sticky 贴底
+  // （margin-top:auto + bottom:0），不遮挡正文，因此非 fixed 时保持上游原生布局、
+  // 只保证贴底读者在座高恢复/长高后仍停在新底部。
+  // 只有当外部 CSS/旧版本把座钉成 position:fixed（脱离文档流）时，才对该座所在的
+  // 唯一滚动容器通过 <head> 里的 #dsh-mobile-composer-clearance 精确加 margin-bottom
+  // （[data-dsh-mobile-compensated] 仅挂在当前 scroller 上），不碰 React 内联 margin。
   var pinnedStats = null;
+  var composerClearanceStyle = null;
+  var scMetaMap = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+  var resizeObserved = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+  var composerResizeObserver = null;
+
+  function composerSeatEl() {
+    return document.querySelector('[data-composer-seat]')
+      || document.querySelector('div[class*="_composerSeat"]');
+  }
+  function scrollBodyEl(seat) {
+    if (!seat) return null;
+    return seat.closest('[data-conversation-scroll]') || seat.parentElement || null;
+  }
+  function isHeroComposer(comp) {
+    if (!comp) return false;
+    return !!comp.closest('[data-content-phase="hero"], [data-phase="hero"]')
+      || !!comp.querySelector('[class*="composerHero"]')
+      || !!comp.closest('[class*="_composerHero"]');
+  }
+
+  function clearPinnedStats() {
+    var bars = document.querySelectorAll('.dsh-mobile-composer-stats');
+    for (var i = 0; i < bars.length; i++) bars[i].classList.remove('dsh-mobile-composer-stats');
+    pinnedStats = null;
+  }
+
+  function clearSeatBottom(comp) {
+    if (comp.style.getPropertyValue("bottom")) comp.style.removeProperty("bottom");
+  }
+
   function pinComposerStats(comp) {
+    var sc = scrollBodyEl(comp);
+    var scope = sc || comp.parentElement || document;
     var bar = null;
-    // 候选范围与座的选择器同源：优先稳定属性钩子，类名片段兜底。
-    var scope = comp.closest('[data-conversation-scroll]')
-      || comp.closest('div[class*="_centerCol"]')
-      || document;
     var bars = scope.querySelectorAll('.dsh-mobile-stats');
     for (var i = 0; i < bars.length; i++) {
       var b = bars[i];
       if (comp.contains(b)) continue;
-      if (b.closest('div[class*="_flowItem"]')) continue;
-      // 条根可能被重复打标（外层容器也是 .dsh-mobile-stats），取最外层
+      if (b.closest('[data-chat-flow-kind], [data-chat-group-key], [data-chat-flow-key], div[class*="_flowItem"], [class*="flowItem"], [role="menu"], [role="dialog"], [role="tooltip"]')) continue;
       while (b.parentElement && b.parentElement.classList &&
         b.parentElement.classList.contains('dsh-mobile-stats') &&
         !comp.contains(b.parentElement)) {
@@ -335,89 +330,165 @@
       bar = b;
       break;
     }
-    if (pinnedStats && pinnedStats !== bar) {
-      pinnedStats.classList.remove('dsh-mobile-composer-stats');
-      pinnedStats = null;
-    }
+    if (pinnedStats && pinnedStats !== bar) pinnedStats.classList.remove('dsh-mobile-composer-stats');
     if (!bar) {
-      comp.style.removeProperty('bottom');
+      pinnedStats = null;
+      clearSeatBottom(comp);
       return 0;
     }
     pinnedStats = bar;
     bar.classList.add('dsh-mobile-composer-stats');
     var h = Math.round(bar.getBoundingClientRect().height);
-    comp.style.setProperty('bottom', h + 'px', 'important');
+    if (comp.style.getPropertyValue('bottom') !== h + 'px' || comp.style.getPropertyPriority('bottom') !== 'important') {
+      comp.style.setProperty('bottom', h + 'px', 'important');
+    }
     return h;
   }
 
-  var composerClearanceStyle = null;
-  function setComposerClearance(px) {
+  function setComposerClearance(px, sc) {
+    var tagged = document.querySelectorAll('[data-dsh-mobile-compensated]');
+    for (var i = 0; i < tagged.length; i++) {
+      if (tagged[i] !== sc || px <= 0) tagged[i].removeAttribute('data-dsh-mobile-compensated');
+    }
+    var rule = '';
+    if (px > 0 && sc) {
+      if (!sc.hasAttribute('data-dsh-mobile-compensated')) sc.setAttribute('data-dsh-mobile-compensated', '');
+      rule = '[data-dsh-mobile-compensated] { margin-bottom: ' + px + 'px !important; scroll-padding-bottom: 16px !important; }';
+    }
     if (!composerClearanceStyle || !composerClearanceStyle.isConnected) {
       composerClearanceStyle = document.getElementById('dsh-mobile-composer-clearance');
       if (!composerClearanceStyle) {
         composerClearanceStyle = document.createElement('style');
         composerClearanceStyle.id = 'dsh-mobile-composer-clearance';
-        document.head.appendChild(composerClearanceStyle);
+        (document.head || document.documentElement).appendChild(composerClearanceStyle);
       }
     }
-    var rule = px > 0
-      ? '[data-conversation-scroll], div[class*="_centerCol"] [class*="_scrollBody"] {' +
-        'margin-bottom:' + px + 'px !important;scroll-padding-bottom:16px !important;}'
-      : '';
-    if (composerClearanceStyle.textContent === rule) return false;
-    composerClearanceStyle.textContent = rule;
+    if (composerClearanceStyle.textContent !== rule) composerClearanceStyle.textContent = rule;
+    if (px > 0 && sc) {
+      return Math.abs((parseFloat(window.getComputedStyle(sc).marginBottom) || 0) - px) < 2;
+    }
     return true;
   }
 
-  // 输入座钉成 fixed 后消息流的补偿测量。
-  //
-  // **选择器**：优先用上游给的稳定 `data-*` 钩子（`data-composer-seat` /
-  // `data-conversation-scroll`），类名片段只作兜底——`_centerCol` / `_composerSeat`
-  // 这类 `[class*="_xxx"]` 片段随构建哈希走，上游一年改三次 DOM 结构时最先失效，
-  // 而失效的表现是**补偿静默归零**：消息流末尾停在固定输入座下面（#14/#16 的现象）。
-  // updateDetailsCol 早就因为同样的理由改成了属性优先（见上方注释）。
-  function composerSeatEl() {
-    return document.querySelector('[data-composer-seat]')
-      || document.querySelector('div[class*="_centerCol"] div[class*="_composerSeat"]');
+  var listenerBoundScrollers = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+  function metaForScroller(sc) {
+    var m = scMetaMap ? scMetaMap.get(sc) : null;
+    if (!m) {
+      m = { atBottom: (sc.scrollHeight - sc.clientHeight - sc.scrollTop <= 4), seatHeight: -1, phase: null, holdBottomUntil: 0, pinRaf: 0 };
+      if (scMetaMap) scMetaMap.set(sc, m);
+    }
+    if (!listenerBoundScrollers || !listenerBoundScrollers.has(sc)) {
+      if (listenerBoundScrollers) listenerBoundScrollers.add(sc);
+      // 用户主动滚动立即解除贴底保持；布局调整（margin/座高变化的两段布局）产生的
+      // 中间态 scroll 事件在保持窗内不得把 atBottom 误刷成 false。
+      var onUserScroll = function () {
+        m.holdBottomUntil = 0;
+        m.atBottom = (sc.scrollHeight - sc.clientHeight - sc.scrollTop <= 4);
+      };
+      sc.addEventListener('wheel', onUserScroll, { passive: true });
+      sc.addEventListener('touchmove', onUserScroll, { passive: true });
+      sc.addEventListener('scroll', function () {
+        var atFloor = (sc.scrollHeight - sc.clientHeight - sc.scrollTop <= 4);
+        if (atFloor) m.atBottom = true;
+        else if (Date.now() > m.holdBottomUntil) m.atBottom = false;
+      }, { passive: true });
+    }
+    return m;
   }
-  function scrollBodyEl(seat) {
-    return document.querySelector('[data-conversation-scroll]')
-      || (seat && seat.parentElement && seat.parentElement.className &&
-        String(seat.parentElement.className).indexOf('_scrollBody') >= 0 ? seat.parentElement : null)
-      || document.querySelector('div[class*="_centerCol"] [class*="_scrollBody"]');
+
+  function pinScrollerToBottom(sc, m) {
+    m.atBottom = true;
+    m.holdBottomUntil = Date.now() + 350;
+    var apply = function () {
+      var floor = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      if (floor - sc.scrollTop > 1) sc.scrollTop = floor;
+    };
+    apply();
+    if (m.pinRaf) cancelAnimationFrame(m.pinRaf);
+    m.pinRaf = requestAnimationFrame(function () {
+      m.pinRaf = 0;
+      apply();
+    });
   }
+
+  function bindComposerResize(comp, sc) {
+    if (typeof ResizeObserver === 'undefined') return;
+    if (!composerResizeObserver) {
+      composerResizeObserver = new ResizeObserver(function () {
+        scheduleFit();
+      });
+    }
+    if (!resizeObserved.has(comp)) { resizeObserved.add(comp); composerResizeObserver.observe(comp); }
+    if (!resizeObserved.has(sc)) { resizeObserved.add(sc); composerResizeObserver.observe(sc); }
+  }
+
+  var fitScheduled = false;
+  function scheduleFit() {
+    if (fitScheduled) return;
+    fitScheduled = true;
+    setTimeout(function () {
+      fitScheduled = false;
+      fitComposerOverlap();
+    }, 40);
+  }
+
   function fitComposerOverlap() {
     var comp = composerSeatEl();
     var sc = comp && scrollBodyEl(comp);
-    // 横屏使用上游桌面布局；hero 页的座留在文档流里。两者都不需要补偿。
-    if (window.innerWidth > 700 || !comp || !sc || comp.querySelector('div[class*="_composerHero"]')) {
-      setComposerClearance(0);
-      if (comp) comp.style.removeProperty('bottom');
-      if (pinnedStats) {
-        pinnedStats.classList.remove('dsh-mobile-composer-stats');
-        pinnedStats = null;
-      }
+    if (!comp || !sc) {
+      setComposerClearance(0, sc || null);
+      if (comp) clearSeatBottom(comp);
+      clearPinnedStats();
       return;
     }
-    var statsH = pinComposerStats(comp) || 0;
-    var want = Math.max(48, Math.round(comp.getBoundingClientRect().height) + statsH + 16);
-    // fixed 座仍位于滚动区的 DOM 内，但已脱离文档流。缩短滚动区本身的盒子，
-    // 才能让它可见的底边始终停在座上方；末尾间隔块只增加可滚动距离，在部分
-    // Android WebView 的 flex/虚拟化布局里仍会让真实内容画到座下面（#16）。
-    var floor = Math.max(0, sc.scrollHeight - sc.clientHeight);
-    var wasAtBottom = floor - sc.scrollTop <= 2;
-    if (setComposerClearance(want) && wasAtBottom) {
-      var nextFloor = Math.max(0, sc.scrollHeight - sc.clientHeight);
-      if (nextFloor - sc.scrollTop > 2) sc.scrollTop = nextFloor;
+    bindComposerResize(comp, sc);
+    var m = metaForScroller(sc);
+    var floor0 = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    if (floor0 - sc.scrollTop <= 2) m.atBottom = true;
+
+    var pos = window.getComputedStyle(comp).position;
+    var phaseEl = comp.closest('[data-content-phase]');
+    var phase = phaseEl ? phaseEl.getAttribute('data-content-phase') : null;
+    var hero = isHeroComposer(comp);
+    var seatH = Math.round(comp.getBoundingClientRect().height);
+    var fixed = pos === 'fixed';
+
+    // 横屏/桌面、hero、非 fixed（上游原生 sticky/流内座）一律零补偿并清残留。
+    if (!isMobileLayout() || hero || !fixed) {
+      setComposerClearance(0, sc);
+      clearSeatBottom(comp);
+      clearPinnedStats();
+      if (isMobileLayout() && !hero && phase !== 'settling' && m.atBottom &&
+          (m.seatHeight !== seatH || m.phase !== phase || floor0 - sc.scrollTop > 2)) {
+        pinScrollerToBottom(sc, m);
+      }
+      m.seatHeight = seatH;
+      m.phase = phase;
+      return;
     }
+
+    // 仅移动端 active 且 fixed 时才钉座外汇总统计条并上移座 bottom。
+    var active = !phase || phase === 'active';
+    var statsH = active ? (pinComposerStats(comp) || 0) : 0;
+    if (!active) {
+      clearPinnedStats();
+      clearSeatBottom(comp);
+    }
+    var vis = window.getComputedStyle(comp).visibility;
+    var want = (phase === 'settling' || vis === 'hidden' || seatH < 2)
+      ? 0
+      : Math.round(seatH + statsH + 12);
+    var changedRule = setComposerClearance(want, sc);
+    if (m.atBottom) {
+      var floor = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      if (changedRule || seatH !== m.seatHeight || floor - sc.scrollTop > 1) pinScrollerToBottom(sc, m);
+    }
+    m.seatHeight = seatH;
+    m.phase = phase;
   }
 
-  // 「打开配置文件」拦截：桌面版这个按钮调 settings.openDocument →
-  // 容器里没有 xdg-open/编辑器，必报"无法打开配置文件"。改走原生桥
-  // （DshNative.openConfig → ConfigEditorActivity 直接编辑容器里的
-  // settings.yaml，dsh-settings-file 的 watcher 会热加载，无需重启）。
-  // 捕获阶段拦截：React 17+ 的事件挂在根容器上，document 捕获阶段
-  // stopPropagation 能拦住原 handler。桥不存在（开发调试）时放行原逻辑。
+  // 「打开配置文件」拦截（0.4.0-rc.2 ui-settings-general locale openDocument 仍为
+  // "打开配置文件" / "Open configuration file"）。容器里没有桌面编辑器，改走原生桥。
   document.addEventListener('click', function (ev) {
     var t = ev.target;
     if (!t || !t.closest) return;
@@ -431,22 +502,25 @@
     window.DshNative.openConfig();
   }, true);
 
-  // 插件页「添加插件」：dsh web 只有插件配置/查看，没有安装入口
-  // （桌面安装走 CLI：dsh plugin --profile web add <pkg>，转发 pnpm）。
-  // 在插件 section 底部注入一行 输入框+按钮，经原生桥在容器里跑同一条 CLI。
-  // 结果通过 window.__dshOnPluginInstallResult 异步回传（安装要联网，可能几分钟）。
+  // 插件页「添加插件」：经原生桥在容器里跑 plugin add CLI。
   function ensurePluginAdder() {
     if (!window.DshNative || !window.DshNative.installPlugin) return;
-    var dlg = document.querySelector('div[role="dialog"], div[class*="_dialog"]');
+    var dlg = document.querySelector('div[role="dialog"]:not([data-shortcut-modal="sidebar"]), div[class*="_dialog"]');
     if (!dlg) return;
-    var heads = dlg.querySelectorAll('[class*="_heading"]');
+    var heads = dlg.querySelectorAll('h1, h2, h3, div, span');
     var sec = null;
     for (var i = 0; i < heads.length; i++) {
       var t = (heads[i].textContent || '').trim();
-      if (t === '插件' || t === 'Plugins') {
-        sec = heads[i].closest('div[class*="_section"]') || heads[i].parentElement;
-        break;
+      if (t !== '插件' && t !== 'Plugins') continue;
+      var childAlso = false;
+      var inner = heads[i].querySelectorAll('div, span');
+      for (var j = 0; j < inner.length; j++) {
+        var it = (inner[j].textContent || '').trim();
+        if (it === '插件' || it === 'Plugins') { childAlso = true; break; }
       }
+      if (childAlso) continue;
+      sec = heads[i].parentElement;
+      break;
     }
     if (!sec || document.getElementById('dsh-mobile-plugin-adder')) return;
 
@@ -495,82 +569,84 @@
     sec.appendChild(row);
   }
 
+  function runAll() {
+    ensureViewport();
+    updateDetailsCol();
+    syncDrawerChrome();
+    tagStatsBar();
+    clampPopovers();
+    fitComposerOverlap();
+    ensurePluginAdder();
+    armTooltipAutohide();
+  }
+
   var scheduled = false;
   var observer = new MutationObserver(function () {
     if (scheduled) return;
     scheduled = true;
     setTimeout(function () {
       scheduled = false;
-      ensureViewport();
-      updateDetailsCol();
-      updateSidebarDrawer();
-      tagStatsBar();
-      clampPopovers();
-      fitComposerOverlap();
-      ensurePluginAdder();
-      armTooltipAutohide();
-    }, 300);
+      runAll();
+    }, 60);
   });
-  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
-  ensureViewport();
-  updateDetailsCol();
-  updateSidebarDrawer();
-  tagStatsBar();
-  clampPopovers();
-  fitComposerOverlap();
-  ensurePluginAdder();
-  armTooltipAutohide();
+  observer.observe(document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['class', 'style', 'data-content-phase', 'data-phase', 'data-sidebar-collapsed', 'data-sidebar-drawer', 'data-rightbar-collapsed'],
+  });
+
+  // 首次同步清理老版本遗留的抽屉类与自绘遮罩（热升级立刻恢复可点击）。
+  runAll();
+
+  // 冷启动温和收起尝试（300~1500ms 内最多 2 次）。
+  setTimeout(gentleStartupClose, 420);
+  setTimeout(gentleStartupClose, 1150);
+
   window.addEventListener('resize', function () {
-    updateSidebarDrawer();
+    syncDrawerChrome();
     fitComposerOverlap();
   });
 
-  // 抽屉里点了会话/工作区行（_sessionRow 等）后自动收起抽屉。
-  // dsh 桌面行为是选中不收起侧栏，手机上不收起就看不到会话内容。
-  // 6 秒窗口内持续强制收起：dsh 导航后可能按持久化状态把侧栏重新展开，
-  // 真机慢渲染时重展开可能拖到导航结束 2~3 秒后，点一次 toggle 容易白收。
-  // 不依赖 body 的 drawer 类（有防抖滞后），点在侧栏里就生效。
+  // 会话行点击：选中会话后收起抽屉一次（+800ms 后一次幂等复查）。
+  // 排除行内 ⋯ 按钮、行内动作 slot、菜单与菜单项（issue #1 防误触保护）；
+  // 注意 0.4.0 抽屉侧栏根节点自带 role="dialog"（data-shortcut-modal="sidebar"），
+  // 不能按 [role="dialog"] 一刀切排除，否则抽屉里所有行都点不中收起逻辑。
+  var ROW_SELECTOR = '[data-row-key^="session:"], [data-slot^="sidebar.session"], div[class*="_sessionRow"]';
+  var ROW_EXCLUDE = '[role="menu"], [role="menuitem"], [data-slot$=".action"], [data-slot$=".actions"], [class*="_rowActions"], [class*="_rowQuickActions"], [class*="_menu"]';
   document.addEventListener('click', function (ev) {
     var t = ev.target;
     if (!t || !t.closest) return;
-    var col = t.closest('div[class*="_sidebarCol"]');
-    if (!col) return;
-    // 行内 ⋯ 按钮和弹出的菜单不是"选中行"：绝不能触发强制收起——
-    // 否则菜单刚打开抽屉就被收掉、菜单被卸载，归档/重命名永远点不中，
-    // 表现就是"点归档立即退回聊天界面但没归上"（issue #1）
-    if (t.closest('[class*="_rowActions"], [class*="_menu"], [role="menu"], [role="menuitem"], [role="dialog"]')) {
-      return;
+    if (t.closest('#dsh-mobile-railbtn, [data-shell-leading] button, [data-sidebar-toggle], [data-sidebar-mask]')) {
+      startupAutoClose = false;
     }
-    if (t.closest('[class*="_sessionRow"], [class*="_workspaceRow"], [class*="_projectRow"], [class*="_newSession"], [data-slot^="sidebar.session"]')) {
-      enforceClosed(Date.now() + 6000);
+    if (t.closest('#dsh-mobile-railbtn, [data-shell-leading] button')) {
+      lastManualOpenAt = Date.now();
+    }
+    if (!isMobileLayout() || t.closest(ROW_EXCLUDE)) return;
+    var row = t.closest(ROW_SELECTOR);
+    if (!row) return;
+    if (!row.closest('div[class*="_sidebarCol"], [data-shortcut-modal="sidebar"], [role="tree"]') &&
+        row.getAttribute('data-slot') === null) return;
+    if (syncDrawer(false)) {
+      var clickedAt = Date.now();
+      setTimeout(function () {
+        if (lastManualOpenAt > clickedAt) return;
+        syncDrawer(false);
+      }, 800);
     }
   }, true);
 
-  // 启动时若侧栏是持久化恢复的展开态，主动收掉——否则进 App 就是
-  // 抽屉+遮罩糊脸，整个界面像盖了层黑纱（所有点击都被遮罩拦掉）。
-  // 用户一旦主动开过抽屉就取消启动兜底，避免和用户抢。
-  // 注意必须用 closest：点击目标通常是按钮里的 <svg>/<line> 子节点，
-  // 直接比 id 会漏判，启动兜底照样把用户刚打开的抽屉收掉（"点了又自己关上"）。
-  var startupEnforce = true;
-  document.addEventListener('click', function (ev) {
-    if (ev.target && ev.target.closest && ev.target.closest('#dsh-mobile-railbtn, #dsh-mobile-drawer-mask')) {
-      startupEnforce = false;
-    }
-  }, true);
-  setTimeout(function () { if (startupEnforce) enforceClosed(Date.now() + 1500); }, 1200);
-  setTimeout(function () { if (startupEnforce) enforceClosed(Date.now() + 2500); }, 3500);
-
-  // 手势触发：屏幕左缘右滑呼出抽屉；抽屉打开时在抽屉/遮罩上左滑收起。
-  // 只在 touchend 判定（passive 监听，不打断页面滚动）：明确横向位移
-  // （|dx|>64 且 |dy|<=50）才触发，竖向滚动/斜滑不误触。
+  // 手势：左缘右滑呼出抽屉；抽屉内/原生遮罩上左滑收起。
   var drawerTouch = null;
   document.addEventListener('touchstart', function (ev) {
     drawerTouch = null;
-    if (window.innerWidth > 700) return;
+    if (!isMobileLayout()) return;
     var t = ev.touches[0];
     if (!t) return;
-    if (document.body.classList.contains('dsh-mobile-drawer')) {
-      if (ev.target && ev.target.closest && ev.target.closest('div[class*="_sidebarCol"], #dsh-mobile-drawer-mask')) {
+    var el = ev.target;
+    if (sidebarIsOpen()) {
+      if (el && el.closest && el.closest('div[class*="_sidebarCol"], [data-sidebar-mask]')) {
         drawerTouch = { x: t.clientX, y: t.clientY, close: true };
       }
     } else if (t.clientX <= 24) {
@@ -585,15 +661,20 @@
     var close = drawerTouch.close;
     drawerTouch = null;
     if (Math.abs(dy) > 50) return;
-    if (!close && dx > 64) openSidebar(2);
-    if (close && dx < -64) closeSidebar();
+    if (!close && dx > 64) {
+      startupAutoClose = false;
+      lastManualOpenAt = Date.now();
+      syncDrawer(true);
+    }
+    if (close && dx < -64) syncDrawer(false);
   }, { passive: true });
 
-  // 兜底自检：observer 只在有 DOM 变更时跑，若某次竞态后页面静止，
-  // 遮罩/抽屉状态可能卡住——每 2 秒按 dsh 真实状态校正一次派生类。
-  setInterval(function () { updateSidebarDrawer(); fitComposerOverlap(); }, 2000);
+  // 慢自检：只清理遗留类/更新悬浮按钮可见性/重测输入座，绝不点击开关。
+  setInterval(function () {
+    syncDrawerChrome();
+    fitComposerOverlap();
+  }, 1000);
 
-  // 软键盘弹出时把聚焦的输入框滚进可视区
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', function () {
       var el = document.activeElement;
@@ -604,8 +685,4 @@
       }
     });
   }
-
-  // 注：不要在这里拦截 touchend 防双击缩放——viewport 已设 maximum-scale=1 +
-  // user-scalable=no，系统层面已禁双击缩放；额外 preventDefault 会吞掉快速连点的
-  // 第二次点击，导致按钮"点不了"。
 })();

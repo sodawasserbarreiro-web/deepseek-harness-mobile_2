@@ -107,7 +107,7 @@ public final class CookieMinter {
         try {
             long issuedAt = System.currentTimeMillis() - 1000;
             long expiresAt = issuedAt + MAX_AGE_MS;
-            String payload = "{\"version\":1,\"authority\":\"" + authority + "\","
+            String payload = "{\"version\":1,\"authority\":\"" + authority + "\",\"deviceKind\":\"browser\","
                     + "\"issuedAt\":" + issuedAt + ",\"expiresAt\":" + expiresAt + "}";
             String body = b64url(payload.getBytes(StandardCharsets.UTF_8));
             String sig = b64url(hmacSha256(secret, body.getBytes(StandardCharsets.UTF_8)));

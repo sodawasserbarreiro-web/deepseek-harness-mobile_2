@@ -57,6 +57,13 @@ public class SettingsActivity extends Activity {
         tlp.bottomMargin = Ui.dp(this, 4);
         list.addView(pageTitle, tlp);
 
+        // ---- 系统发行版 ----
+        addHeader("系统发行版（Ubuntu / Fedora / Alpine）");
+        LinearLayout distroCard = Ui.card(this);
+        DistroSpec currentDistro = DistroSpec.forId(prefs.getDistro());
+        addRow(distroCard, "系统发行版", currentDistro.getDisplayName() + " — 点击切换", v -> pickDistro());
+        list.addView(distroCard, cardLp());
+
         // ---- SD 卡映射 ----
         addHeader("SD 卡映射（容器 /mnt/sd）");
         LinearLayout sdCard = Ui.card(this);
@@ -236,7 +243,7 @@ public class SettingsActivity extends Activity {
         resetBtn.setTextColor(0xFFE54545);
         resetBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
                 .setTitle("重置容器")
-                .setMessage("将删除 Ubuntu 容器及其中全部数据，下次启动重新安装。确定？")
+                .setMessage("将删除当前容器及其中全部数据，下次启动重新安装。确定？")
                 .setPositiveButton("重置", (d, w) -> {
                     HarnessService.stopService(this);
                     new Thread(() -> {
@@ -251,6 +258,63 @@ public class SettingsActivity extends Activity {
                 .setNegativeButton("取消", null)
                 .show());
         list.addView(resetBtn, btnLp());
+    }
+
+    private void pickDistro() {
+        final List<DistroSpec> specs = DistroSpec.all();
+        String[] items = new String[specs.size()];
+        int checked = 0;
+        for (int i = 0; i < specs.size(); i++) {
+            items[i] = specs.get(i).getDisplayName()
+                    + (specs.get(i).isApk() ? "（musl，apk 安装 Node）" : specs.get(i).isDnf() ? "（OCI 镜像，dnf）" : "（apt）");
+            if (specs.get(i).getId().equals(prefs.getDistro())) checked = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择系统发行版")
+                .setSingleChoiceItems(items, checked, (d, which) -> {
+                    d.dismiss();
+                    String chosen = specs.get(which).getId();
+                    if (!chosen.equals(prefs.getDistro())) confirmSwitchDistro(chosen);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmSwitchDistro(String chosenId) {
+        final DistroSpec target = DistroSpec.forId(chosenId);
+        File rootfs = ProotRunner.rootfsDir(this);
+        if (!DistroSpec.isRootfsInstalled(rootfs)) {
+            prefs.setDistro(chosenId);
+            refresh();
+            toast("已选择 " + target.getDisplayName() + "，安装时生效");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("切换为 " + target.getDisplayName() + "？")
+                .setMessage("切换发行版需要清空现有容器并重新安装（容器内文件、配置与 API key 会全部删除）。确定继续？")
+                .setPositiveButton("清空并重新安装", (d, w) -> {
+                    prefs.setDistro(chosenId);
+                    HarnessService.stopService(this);
+                    new Thread(() -> {
+                        long deadline = System.currentTimeMillis() + 5000;
+                        while (HarnessService.isRunning() && System.currentTimeMillis() < deadline) {
+                            try {
+                                Thread.sleep(200);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                break;
+                            }
+                        }
+                        BootstrapInstaller.deleteRecursively(ProotRunner.rootfsDir(this));
+                        prefs.setSetupDone(false);
+                        runOnUiThread(() -> {
+                            startActivity(new Intent(this, SetupActivity.class));
+                            finish();
+                        });
+                    }, "dsh-switch-distro").start();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private String sdDisplay() {

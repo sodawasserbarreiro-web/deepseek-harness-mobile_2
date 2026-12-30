@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 /**
- * Export this repository's patched harness packages into the Android app's
- * assets, so the container stops depending on the npm-published copy of those
- * packages.
+ * Export the patched harness packages into the Android app's assets so the
+ * container installs one pinned upstream dsh release and then receives this
+ * repository's runtime patches over it.
  *
- * The app installs `@deepseek-ai/dsh` from the npm registry and then overwrites
- * the packages listed here with these assets (see HarnessOverlay.java). Only
- * packages this fork actually patches belong in OVERLAY_PACKAGES; each one is
- * packed exactly as `npm publish` would ship it.
+ * Starting with dsh 0.4.x the shared guarded-write publication moved out of
+ * `dsh-fs-local` into `@deepseek-ai/dsh-util-file-operations` (`fileOperation`).
+ * This script downloads that exact published npm package and applies the
+ * mobile hard-link-free / symlink-link fallback patch directly to `lib/index.js`
+ * inside `fileOperation`'s body, because `fileOperation`'s source text is
+ * serialized onto execution hosts (`env.fs` / `env.path` only, no module-scope
+ * helpers may be referenced).
  *
- * Usage (from the repository root, after `pnpm run build:lib:host`):
- *   node dsh-mobile/tools/build-harness-overlay.mjs
+ * Usage (from the repository root; needs `curl` and `tar` on PATH, Node 24):
+ *   node dsh-mobile/tools/build-harness-overlay.mjs [--harness-version 0.4.0-rc.2] [--registry https://registry.npmjs.org]
  *
- * The version recorded per package is the version the installed tree must
- * carry: the app skips an overlay whose version does not match.
+ * Environment equivalents: HARNESS_OVERLAY_VERSION, HARNESS_OVERLAY_NPM_REGISTRY.
  */
 
 import { createHash } from 'node:crypto'
@@ -22,40 +24,89 @@ import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { x } from 'tar'
 
-/** Harness packages this fork patches; each must be a workspace package. */
-const OVERLAY_PACKAGES = ['@deepseek-ai/dsh-fs-local']
+/** Harness packages patched for mobile proot containers; each version must equal harnessVersion. */
+const OVERLAY_PACKAGES = ['@deepseek-ai/dsh-util-file-operations']
+
+/** Payload copied into the APK. */
+const SHIP = ['lib', 'package.json']
+
+/** Exact snippet in `@deepseek-ai/dsh-util-file-operations` 0.4.0-rc.2 `lib/index.js`. */
+const ORIGINAL_PUBLISH_ANCHOR = `\t\t\tif (options.createIfAbsent === true) try {
+\t\t\t\tawait (hooks.linkFile ?? fs.link)(tempPath, path);
+\t\t\t} catch (error) {
+\t\t\t\tawait guardedCreateFailure(error, path, display);
+\t\t\t}`
 
 /**
- * Payload copied into the APK. Only what the container actually loads: the
- * overlay replaces files in an installed package, so it ships no docs, license,
- * or tests.
+ * Inline, serialization-safe replacement: helpers live inside the function
+ * body and use only `env.fs` (`fs`) and closure-local `fail` /
+ * `guardedCreateFailure` / `hooks`. Fallback uses `open('wx')` reservation plus
+ * `rename` over our own reservation, cleans reservation on failure, and repairs
+ * proot `--link2symlink` implementations where `link()` silently creates a
+ * symlink to staging instead of a hard link.
  */
-const SHIP = ['lib', 'package.json']
+const PATCHED_PUBLISH_SNIPPET = `\t\t\tif (options.createIfAbsent === true) {
+\t\t\t\tconst inspectTarget = (target) => (hooks.inspectPublicationTarget ?? ((p) => fs.lstat(p, { bigint: true })))(target);
+\t\t\t\tconst linkRefused = (error) => error instanceof Error && "code" in error && (error.code === "EPERM" || error.code === "ENOTSUP" || error.code === "EOPNOTSUPP");
+\t\t\t\tconst publishExclusive = async () => {
+\t\t\t\t\tlet reservation;
+\t\t\t\t\ttry {
+\t\t\t\t\t\treservation = await fs.open(path, "wx", 0o600);
+\t\t\t\t\t} catch (error) {
+\t\t\t\t\t\treturn await guardedCreateFailure(error, path, display);
+\t\t\t\t\t}
+\t\t\t\t\ttry {
+\t\t\t\t\t\tawait reservation.close();
+\t\t\t\t\t\tawait fs.rename(tempPath, path);
+\t\t\t\t\t} catch (error) {
+\t\t\t\t\t\ttry {
+\t\t\t\t\t\t\tawait fs.rm(path, { force: true });
+\t\t\t\t\t\t} catch (cleanupError) { /* reservation removal failure must not replace the publication error */ }
+\t\t\t\t\t\tthrow error;
+\t\t\t\t\t}
+\t\t\t\t};
+\t\t\t\tlet linked = false;
+\t\t\t\ttry {
+\t\t\t\t\tawait (hooks.linkFile ?? fs.link)(tempPath, path);
+\t\t\t\t\tlinked = true;
+\t\t\t\t} catch (error) {
+\t\t\t\t\tif (!linkRefused(error)) await guardedCreateFailure(error, path, display);
+\t\t\t\t}
+\t\t\t\tif (linked) {
+\t\t\t\t\tconst committed = await inspectTarget(path).catch(() => void 0);
+\t\t\t\t\tif (committed && committed.isSymbolicLink && committed.isSymbolicLink()) {
+\t\t\t\t\t\ttry {
+\t\t\t\t\t\t\tawait fs.unlink(path);
+\t\t\t\t\t\t} catch (unlinkError) { /* exclusive reservation below handles concurrent creators */ }
+\t\t\t\t\t\tawait publishExclusive();
+\t\t\t\t\t} else if (!committed || typeof committed.isFile !== "function" || !committed.isFile()) {
+\t\t\t\t\t\tthrow fail("FS_NOT_REGULAR_FILE", \`cannot write "\${display}": published entry is not a regular file\`);
+\t\t\t\t\t}
+\t\t\t\t} else {
+\t\t\t\t\tawait publishExclusive();
+\t\t\t\t}
+\t\t\t\tconst published = await inspectTarget(path);
+\t\t\t\tif (!published || typeof published.isFile !== "function" || !published.isFile()) throw fail("FS_NOT_REGULAR_FILE", \`cannot write "\${display}": published entry is not a regular file\`);
+\t\t\t}`
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const assetRoot = join(repoRoot, 'dsh-mobile', 'app', 'src', 'main', 'assets', 'harness-overlay')
 
+function argValue(flag, envName, fallback) {
+  const eq = process.argv.find(a => a.startsWith(flag + '='))
+  if (eq) return eq.slice(flag.length + 1)
+  const i = process.argv.indexOf(flag)
+  if (i !== -1 && process.argv[i + 1]) return process.argv[i + 1]
+  return process.env[envName] || fallback
+}
+
+const harnessVersion = argValue('--harness-version', 'HARNESS_OVERLAY_VERSION', '0.4.0-rc.2')
+const registry = argValue('--registry', 'HARNESS_OVERLAY_NPM_REGISTRY', 'https://registry.npmjs.org').replace(/\/+$/, '')
+
 /** Asset directory name for a package name, without characters Android assets cannot hold. */
 function assetDirName(packageName) {
   return packageName.replace(/^@/, '').replaceAll('/', '-')
-}
-
-/** Workspace directory of a package name, from the `packages/<group>/<name>` layout. */
-async function findWorkspaceDir(packageName) {
-  const groups = await readdir(join(repoRoot, 'packages'), { withFileTypes: true })
-  for (const group of groups) {
-    if (!group.isDirectory()) continue
-    const candidates = await readdir(join(repoRoot, 'packages', group.name), { withFileTypes: true })
-    for (const candidate of candidates) {
-      if (!candidate.isDirectory()) continue
-      const manifestPath = join(repoRoot, 'packages', group.name, candidate.name, 'package.json')
-      const manifest = await readFile(manifestPath, 'utf8').then(JSON.parse).catch(() => undefined)
-      if (manifest?.name === packageName) return join(repoRoot, 'packages', group.name, candidate.name)
-    }
-  }
-  throw new Error(`${packageName}: no workspace package declares this name`)
 }
 
 /** Recursively list files under a directory as POSIX-relative paths. */
@@ -70,37 +121,36 @@ async function listFiles(root, current = root) {
   return found.sort()
 }
 
-/** Newest modification time under a directory, or undefined when it holds no file. */
-async function newestMtime(root) {
-  let newest
-  for (const entry of await readdir(root, { withFileTypes: true })) {
-    const absolute = join(root, entry.name)
-    const candidate = entry.isDirectory() ? await newestMtime(absolute) : (await stat(absolute)).mtimeMs
-    if (candidate !== undefined && (newest === undefined || candidate > newest)) newest = candidate
-  }
-  return newest
-}
-
 /** SHA-256 of a file, lowercase hex. */
 async function sha256(file) {
   return createHash('sha256').update(await readFile(file)).digest('hex')
 }
 
-/**
- * Fail when a produced asset is untracked-but-ignored, because Git would then
- * never carry it: a clone or CI build would ship an overlay without the patched
- * code while every local check still passes. `lib/` is the known trap — the root
- * .gitignore excludes that directory name everywhere.
- * @param files - absolute paths of the produced assets.
- */
-function assertNotIgnored(files) {
+/** Download an npm package tarball via curl into dest. */
+async function downloadTarball(packageName, version, dest) {
+  const unscopedName = packageName.split('/')[1]
+  const basename = `${unscopedName}-${version}.tgz`
+  const url = `${registry}/${packageName}/-/${basename}`
+  execFileSync('curl', ['-fsSL', '--retry', '3', '--max-time', '120', '-o', dest, url], { stdio: ['ignore', 'inherit', 'inherit'] })
+}
+
+/** Fail when a produced asset is untracked-but-ignored so Git would drop it from a commit. */
+async function assertNotIgnored(files) {
+  const inGit = (() => {
+    try {
+      return execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() === 'true'
+    } catch {
+      return false
+    }
+  })()
+  if (!inGit) return
   const ignored = []
   for (const file of files) {
     try {
       execFileSync('git', ['check-ignore', '-q', '--', file], { cwd: repoRoot, stdio: ['ignore', 'ignore', 'ignore'] })
       ignored.push(file)
     } catch {
-      // Exit status 1 means "not ignored", which is the expected result.
+      // Exit status 1 means not ignored.
     }
   }
   if (ignored.length > 0) {
@@ -108,51 +158,18 @@ function assertNotIgnored(files) {
   }
 }
 
-/**
- * Run a command to completion. Windows resolves `pnpm` through PATHEXT only in
- * a shell, so the command runs through `cmd.exe /c` there.
- * @param command - executable name, resolved from PATH.
- * @param args - arguments passed verbatim.
- * @param options - child-process options.
- */
-function run(command, args, options) {
-  if (process.platform === 'win32') {
-    execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', command, ...args], options)
-    return
+/** Apply the mobile publication patch to one package's lib/index.js; return file list. */
+async function applyPackagePatch(packageName, extracted) {
+  if (packageName !== '@deepseek-ai/dsh-util-file-operations') {
+    throw new Error(`${packageName}: no mobile patch defined for this package`)
   }
-  execFileSync(command, args, options)
-}
-
-/** Pack one workspace package and unpack the published payload into scratch. */
-async function packOne(packageName, scratch) {
-  const workspaceDir = await findWorkspaceDir(packageName)
-  const packDir = join(scratch, assetDirName(packageName))
-  await mkdir(packDir, { recursive: true })
-  run('pnpm', ['--filter', packageName, 'pack', '--pack-destination', packDir], {
-    cwd: repoRoot,
-    stdio: ['ignore', 'ignore', 'inherit'],
-  })
-  const archives = (await readdir(packDir)).filter(name => name.endsWith('.tgz'))
-  if (archives.length !== 1) {
-    throw new Error(`${packageName}: expected one packed tarball, found ${archives.join(', ') || 'none'}`)
+  const indexFile = join(extracted, 'lib', 'index.js')
+  const source = await readFile(indexFile, 'utf8')
+  const occurrences = source.split(ORIGINAL_PUBLISH_ANCHOR).length - 1
+  if (occurrences !== 1) {
+    throw new Error(`${packageName}: expected exactly one publication anchor, found ${occurrences} (upstream code changed?)`)
   }
-  await x({ file: join(packDir, archives[0]), cwd: packDir })
-
-  const extracted = join(packDir, 'package')
-  const manifest = JSON.parse(await readFile(join(extracted, 'package.json'), 'utf8'))
-  if (manifest.name !== packageName) {
-    throw new Error(`${packageName}: packed tarball declares "${manifest.name}"`)
-  }
-
-  // npm normalizes tarball entry mtimes, so staleness compares the workspace's
-  // own build output against src/ rather than the extracted copy.
-  const sourceRoot = join(workspaceDir, 'src')
-  const newestSource = await newestMtime(sourceRoot).catch(() => undefined)
-  const built = join(workspaceDir, 'lib', 'index.js')
-  if (newestSource !== undefined && newestSource > (await stat(built)).mtimeMs) {
-    console.warn(`⚠ ${packageName}: src/ is newer than ${relative(repoRoot, built)} — run \`pnpm run build:lib:host\` first.`)
-  }
-  return { version: manifest.version, extracted }
+  await writeFile(indexFile, source.replace(ORIGINAL_PUBLISH_ANCHOR, PATCHED_PUBLISH_SNIPPET), 'utf8')
 }
 
 async function main() {
@@ -161,18 +178,22 @@ async function main() {
     await rm(assetRoot, { recursive: true, force: true })
     await mkdir(assetRoot, { recursive: true })
 
-    // Every workspace package carries the repository version, so the root version
-    // is the harness version this overlay targets; the app pins its container
-    // install to it instead of tracking the registry's `latest`.
-    const harnessVersion = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8')).version
     const rows = []
     let bytes = 0
     const produced = [join(assetRoot, 'manifest.tsv'), join(assetRoot, 'harness-version.txt')]
     for (const packageName of OVERLAY_PACKAGES) {
-      const { version, extracted } = await packOne(packageName, scratch)
-      if (version !== harnessVersion) {
-        throw new Error(`${packageName}@${version} 与仓库版本 ${harnessVersion} 不一致：覆盖层只能针对同一版本发布`)
+      const tgz = join(scratch, `${assetDirName(packageName)}.tgz`)
+      await downloadTarball(packageName, harnessVersion, tgz)
+      const extractDir = join(scratch, assetDirName(packageName) + '-extract')
+      await mkdir(extractDir, { recursive: true })
+      execFileSync('tar', ['-xzf', tgz, '-C', extractDir], { stdio: ['ignore', 'inherit', 'inherit'] })
+      const extracted = join(extractDir, 'package')
+      const manifest = JSON.parse(await readFile(join(extracted, 'package.json'), 'utf8'))
+      if (manifest.name !== packageName || manifest.version !== harnessVersion) {
+        throw new Error(`${packageName}: tarball declares ${manifest.name}@${manifest.version}, expected @${harnessVersion}`)
       }
+
+      await applyPackagePatch(packageName, extracted)
       const target = join(assetRoot, assetDirName(packageName))
       for (const shipped of SHIP) {
         await cp(join(extracted, shipped), join(target, shipped), { recursive: true })
@@ -181,11 +202,11 @@ async function main() {
       for (const relPath of await listFiles(target)) {
         const absolute = join(target, ...relPath.split('/'))
         produced.push(absolute)
-        rows.push(`${packageName}\t${version}\t${relPath}\t${await sha256(absolute)}`)
+        rows.push(`${packageName}\t${manifest.version}\t${relPath}\t${await sha256(absolute)}`)
         bytes += (await stat(absolute)).size
         files += 1
       }
-      console.log(`overlay: ${packageName}@${version} → ${relative(repoRoot, target)} (${String(files)} file(s))`)
+      console.log(`overlay: ${packageName}@${manifest.version} (patched) → ${relative(repoRoot, target)} (${String(files)} file(s))`)
     }
 
     await writeFile(
@@ -194,7 +215,7 @@ async function main() {
       'utf8',
     )
     await writeFile(join(assetRoot, 'harness-version.txt'), `${harnessVersion}\n`, 'utf8')
-    assertNotIgnored(produced)
+    await assertNotIgnored(produced)
     console.log(`overlay manifest: ${String(rows.length)} entry(ies), ${String(bytes)} bytes, harness ${harnessVersion}`)
   } finally {
     await rm(scratch, { recursive: true, force: true })

@@ -27,7 +27,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 首启引导安装：下载 Ubuntu rootfs、proot、Node.js，并在容器内安装 dsh。
+ * 首启引导安装：按所选发行版下载 Ubuntu/Fedora/Alpine rootfs、proot、Node.js，并在容器内安装 dsh。
  * 所有方法都在调用线程执行，由调用方放到后台线程。
  */
 public final class BootstrapInstaller {
@@ -77,31 +77,26 @@ public final class BootstrapInstaller {
     }
 
     /**
-     * 展开 assets 里随 APK 携带的 harness 覆盖层，返回展开目录。
-     *
-     * <p>展开失败时返回一个空目录：覆盖逻辑读到空清单会整体跳过，安装流程继续。
-     *
-     * @return 展开后的覆盖层目录
+     * 展开 assets 里的 harness 覆盖层；失败清理重试一次，仍失败抛 IOException 让安装明确失败。
      */
-    private File extractHarnessOverlay() {
+    private File extractHarnessOverlay() throws IOException {
         File destination = new File(ctx.getCacheDir(), "harness-overlay");
-        try {
-            return HarnessOverlayAssets.extract(ctx, destination);
-        } catch (Exception e) {
-            log("⚠ harness 覆盖层资产展开失败（本次不做覆盖）: " + e);
-            return destination;
+        Exception last = null;
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            checkCancelled();
+            try {
+                return HarnessOverlayAssets.extract(ctx, destination);
+            } catch (Exception e) {
+                last = e;
+                log("⚠ harness 覆盖层资产展开失败（第 " + attempt + " 次）: " + e.getMessage());
+                deleteRecursively(destination);
+            }
         }
+        throw new IOException("harness 覆盖层资产展开失败，已重试仍不成功: "
+                + (last == null ? "未知原因" : last.getMessage()), last);
     }
 
-    /**
-     * 用覆盖层覆盖容器内 npm 装好的同名包。
-     *
-     * <p>只打日志不抛异常：覆盖失败时容器继续用上游包（行为与不装补丁一致），
-     * 不能让一个可选步骤失败掉整个安装。版本不匹配的包会被 HarnessOverlay 跳过。
-     *
-     * @param rootfs    容器 rootfs 根目录
-     * @param overlayDir 已展开的覆盖层目录
-     */
+    /** 用覆盖层覆盖同名包；应用异常只记日志，不影响已对齐的上游包启动。 */
     private void applyHarnessOverlay(File rootfs, File overlayDir) {
         try {
             log(HarnessOverlay.apply(rootfs, overlayDir));
@@ -111,26 +106,22 @@ public final class BootstrapInstaller {
     }
 
     /**
-     * 把容器内的 dsh 对齐到指定版本，版本一致时什么都不做。
-     *
-     * <p>供服务启动时的自愈使用：用户升级 APK 后，已有容器里装的仍是旧版 dsh，
-     * 而补丁包只对目标版本做过校验——这里就地把它装成目标版本，随后覆盖逻辑即可
-     * 正常生效，无需重装整个容器。需要联网（npm 装包），失败只写日志。
-     *
-     * @param ctx           上下文
-     * @param targetVersion 目标 dsh 版本；为 null 时直接返回 false
-     * @param logFile       追加写日志的文件
-     * @return 对齐后容器内版本与目标一致时为 true
+     * 把容器内的 dsh 对齐到目标版本；版本不一致或 dsh bin 缺失时执行 npm 全局安装。
      */
     public static boolean alignHarnessVersion(Context ctx, String targetVersion, File logFile) {
-        if (targetVersion == null) return false;
+        if (targetVersion == null || targetVersion.trim().isEmpty()) return false;
         File rootfs = ProotRunner.rootfsDir(ctx);
-        if (targetVersion.equals(HarnessOverlay.installedHarnessVersion(rootfs))) return true;
-        appendLog(logFile, "[harness] 对齐 dsh 版本 → " + targetVersion);
+        String before = HarnessOverlay.installedHarnessVersion(rootfs);
+        String binBefore = NodeRuntime.dshBin(rootfs);
+        if (targetVersion.equals(before) && binBefore != null) {
+            appendLog(logFile, "[harness] 已安装且版本一致（" + before + "）");
+            return true;
+        }
+        appendLog(logFile, "[harness] 开始对齐 dsh：当前版本=" + before
+                + "，目标版本=" + targetVersion + "，当前 dsh bin=" + binBefore);
         BootstrapInstaller installer = new BootstrapInstaller(ctx, new Listener() {
             @Override
             public void onStage(String stage, int percent) {
-                appendLog(logFile, "[harness] " + stage);
             }
 
             @Override
@@ -140,32 +131,37 @@ public final class BootstrapInstaller {
 
             @Override
             public void onDone(boolean success, String error) {
-                appendLog(logFile, success ? "[harness] 对齐完成" : "[harness] 对齐失败: " + error);
             }
         });
+        String npm = NodeRuntime.npmBin(rootfs);
         try {
-            installer.runInContainer(Arrays.asList("/opt/node/bin/npm", "config", "set", "registry",
+            installer.runInContainer(Arrays.asList(npm, "config", "set", "registry",
                     installer.prefs.getNpmRegistry()), 0, 0);
-            installer.runInContainer(Arrays.asList("/opt/node/bin/npm", "install", "-g",
+            installer.runInContainer(Arrays.asList(npm, "install", "-g",
                     "@deepseek-ai/dsh@" + targetVersion), 0, 0);
         } catch (Exception e) {
-            appendLog(logFile, "[harness] 对齐失败（继续用容器内现有版本）: " + e);
+            String afterFail = HarnessOverlay.installedHarnessVersion(rootfs);
+            appendLog(logFile, "[harness] 对齐失败：版本 " + before + " -> " + afterFail
+                    + "（目标 " + targetVersion + "），原因: " + e.getMessage() + "（继续走覆盖层哈希自愈）");
             return false;
         }
         String aligned = HarnessOverlay.installedHarnessVersion(rootfs);
-        appendLog(logFile, "[harness] 对齐后版本 " + aligned);
-        return targetVersion.equals(aligned);
+        String binAfter = NodeRuntime.dshBin(rootfs);
+        boolean ok = targetVersion.equals(aligned) && binAfter != null;
+        appendLog(logFile, "[harness] 对齐后版本 " + before + " -> " + aligned
+                + "，dsh bin=" + binAfter + "，结果=" + (ok ? "成功" : "版本或 bin 仍不符"));
+        return ok;
     }
 
     /**
-     * 已有容器升级 Node 24；升级会替换 /opt/node，随后由 harness 对齐流程重装 dsh。
-     *
-     * @return Node 24.9+ 已就绪时为 true；下载或解压失败时返回 false
+     * 确保容器内 Node 满足 ^24.22.3 || >=26.13.1：官方 glibc 包用于 Ubuntu/Fedora，Alpine 走 apk。
      */
     public static boolean ensureNode24(Context context, File logFile) {
         File rootfs = ProotRunner.rootfsDir(context);
         if (NodeRuntime.isSupported(rootfs)) return true;
-        appendLog(logFile, "[node] 升级 Node.js 到 24.x（当前 harness 要求 >=24.9）");
+        DistroSpec distro = DistroSpec.forId(DistroSpec.detectInstalledId(rootfs));
+        appendLog(logFile, "[node] 升级/安装 Node.js（要求 " + NodeRuntime.REQUIRED_RANGE_TEXT
+                + "，当前发行版 " + distro.getDisplayName() + "）");
         BootstrapInstaller installer = new BootstrapInstaller(context, new Listener() {
             @Override
             public void onStage(String stage, int percent) {
@@ -182,14 +178,23 @@ public final class BootstrapInstaller {
             }
         });
         try {
-            File downloads = new File(ProotRunner.baseDir(context), "dl");
-            if (!downloads.isDirectory() && !downloads.mkdirs()) {
-                throw new IOException("无法创建下载目录: " + downloads);
+            if (distro.usesOfficialNodeTar()) {
+                File downloads = new File(ProotRunner.baseDir(context), "dl");
+                if (!downloads.isDirectory() && !downloads.mkdirs()) {
+                    throw new IOException("无法创建下载目录: " + downloads);
+                }
+                installer.installNode(rootfs, downloads);
+            } else {
+                writeAlpineRepositories(rootfs);
+                for (List<String> cmd : distro.nodeInstallSteps()) {
+                    installer.runInContainer(cmd, 0, 0);
+                }
             }
-            installer.installNode(rootfs, downloads);
-            return NodeRuntime.isSupported(rootfs);
+            boolean ok = NodeRuntime.isSupported(rootfs);
+            if (!ok) appendLog(logFile, "[node] Node 安装后版本仍不满足 " + NodeRuntime.REQUIRED_RANGE_TEXT);
+            return ok;
         } catch (Exception e) {
-            appendLog(logFile, "[node] Node.js 24 升级失败: " + e);
+            appendLog(logFile, "[node] Node.js 升级失败: " + e);
             return false;
         }
     }
@@ -205,47 +210,60 @@ public final class BootstrapInstaller {
         deleteRecursively(new File(rootfs, "opt/node"));
         //noinspection ResultOfMethodCallIgnored
         new File(rootfs, "opt/node").mkdirs();
-        extractTar(nodeTar, new File(rootfs, "opt/node"), false, 1);
+        RootfsExtractor.extract(nodeTar, new File(rootfs, "opt/node"), 1,
+                name -> checkCancelled());
         log("Node.js 24 就绪");
     }
 
     /** 执行完整安装流程。 */
     public void run() {
         try {
+            DistroSpec distro = DistroSpec.forId(prefs.getDistro());
             File base = ProotRunner.baseDir(ctx);
             File dl = new File(base, "dl");
             //noinspection ResultOfMethodCallIgnored
             dl.mkdirs();
             File rootfs = ProotRunner.rootfsDir(ctx);
 
-            // 0. 宿主环境检查：部分 Android 15/16 设备是 16KB 页内核，
-            //    4KB 对齐的 ELF（Ubuntu/Node 官方包）在上面 exec 直接 ENOEXEC
-            long pageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
-            log("宿主内核页大小: " + pageSize + " 字节");
-            if (pageSize == 16384) {
-                log("⚠ 这是 16KB 页设备：Ubuntu rootfs 与 Node.js 官方二进制为 4KB 对齐，"
-                        + "可能无法执行（Exec format error）；"
-                        + "proot 本体用 Termux 新版构建（16KB 对齐）不受影响。");
+            if (DistroSpec.isRootfsInstalled(rootfs)) {
+                String installedDistro = DistroSpec.detectInstalledId(rootfs);
+                if (!distro.getId().equals(installedDistro)) {
+                    throw new IOException("容器内已安装发行版为 " + installedDistro
+                            + "，与当前选择的 " + distro.getId() + " 不一致；"
+                            + "请到设置切换发行版并确认清空重装（或改回原发行版）");
+                }
             }
 
-            // 1. rootfs
-            File rootfsTar = new File(dl, "ubuntu-base.tar.gz");
-            if (!new File(rootfs, "bin/bash").isFile()) {
-                stage("下载 Ubuntu rootfs", 2);
+            long pageSize = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
+            log("宿主内核页大小: " + pageSize + " 字节，发行版: " + distro.getDisplayName());
+            if (pageSize == 16384) {
+                log("⚠ 这是 16KB 页设备：部分 rootfs 与 Node.js 官方二进制为 4KB 对齐，"
+                        + "可能无法执行（Exec format error）；proot 本体用 Termux 新版构建不受影响。");
+            }
+
+            // 1. rootfs（Ubuntu 普通 tar.gz；Fedora OCI tar.xz；Alpine minirootfs tar.gz）
+            File rootfsTar = new File(dl, distro.getArchiveFileName());
+            if (!DistroSpec.isRootfsInstalled(rootfs)) {
+                stage("下载 " + distro.getDisplayName() + " rootfs", 2);
                 download(prefs.getRootfsUrl(), rootfsTar, 2, 25);
                 checkCancelled();
                 stage("解压 rootfs", 26);
                 deleteRecursively(rootfs);
-                //noinspection ResultOfMethodCallIgnored
-                rootfs.mkdirs();
-                extractTar(rootfsTar, rootfs, true, 0);
-                log("rootfs 解压完成");
+                if (!rootfs.mkdirs() && !rootfs.isDirectory()) {
+                    throw new IOException("无法创建 rootfs 目录: " + rootfs);
+                }
+                RootfsExtractor.extract(rootfsTar, rootfs, 0, name -> checkCancelled());
+                if (!new File(rootfs, "bin/sh").exists() && !Files.isSymbolicLink(new File(rootfs, "bin/sh").toPath())) {
+                    throw new IOException("rootfs 解压后缺少 /bin/sh");
+                }
+                writeDistroMarkers(rootfs, distro);
+                log(distro.getDisplayName() + " rootfs 解压完成");
             } else {
-                log("rootfs 已存在，跳过");
+                log(distro.getDisplayName() + " rootfs 已存在，跳过");
+                writeDistroMarkersIfMissing(rootfs, distro);
             }
 
-            // 2. proot（含 loader：proot 启动任何 ELF 都需要它，编译内置路径指向
-            //    Termux 私有目录，跨 uid 读取即 EACCES，必须随包提取并设 PROOT_LOADER）
+            // 2. proot（含 loader）
             File proot = ProotRunner.prootBin(ctx);
             File loader = new File(base, "loader");
             if (!proot.isFile() || !loader.isFile()) {
@@ -267,7 +285,6 @@ public final class BootstrapInstaller {
             } else {
                 log("proot 已存在，跳过");
             }
-            // 16KB 页设备上核对 proot/loader 的 ELF 对齐是否达标（Termux 新构建应为 16384）
             if (pageSize == 16384) {
                 long align = elfMaxAlign(proot);
                 log("proot ELF 对齐: " + align);
@@ -276,7 +293,6 @@ public final class BootstrapInstaller {
                 }
             }
 
-            // 2b. proot 依赖库（Termux proot 动态链接 libtalloc.so.2 / libandroid-shmem.so）
             File libDir = new File(base, "lib");
             File tallocSo = new File(libDir, "libtalloc.so.2");
             if (!tallocSo.isFile()) {
@@ -299,125 +315,150 @@ public final class BootstrapInstaller {
                 log("proot 依赖库已存在，跳过");
             }
 
-            // 3. Node.js -> rootfs/opt/node；dsh 0.2.2 起要求 Node >=24.9。
-            if (!NodeRuntime.isSupported(rootfs)) {
-                installNode(rootfs, dl);
-            } else {
-                log("Node.js 24 已存在，跳过");
-            }
-
-            // 4. 容器内基础配置
-            stage("配置容器", 72);
+            // 3. 基础容器配置（DNS / apt 源或 apk 源 / 工作区 xdg-user-dir），需在 apk/apt 之前写好
+            stage("配置容器", 71);
             writeContainerConfig(rootfs);
 
-            // 4b. 编译工具链（dsh 依赖的 node-pty 需要 python3/make/g++ 现场编译）
-            File gxx = new File(rootfs, "usr/bin/g++");
-            if (!gxx.isFile()) {
-                stage("安装编译工具链", 74);
-                // 保底重试：网络/源抖动导致失败时清理重试一次，仍失败则跳过——
-                // 不中断整个安装（node-pty 在服务启动前还有 HarnessService 的兜底重编）。
+            // 4. Node.js：Alpine musl 不能用官方 glibc tar，走 apk nodejs npm；Ubuntu/Fedora 走 /opt/node 官方包
+            if (distro.usesOfficialNodeTar()) {
+                if (!NodeRuntime.isSupported(rootfs)) {
+                    installNode(rootfs, dl);
+                } else {
+                    log("Node.js 已满足 " + NodeRuntime.REQUIRED_RANGE_TEXT + "，跳过");
+                }
+            } else if (!NodeRuntime.isSupported(rootfs)) {
+                stage("安装 Node.js（apk nodejs/npm）", 69);
+                boolean nodeOk = false;
+                for (int attempt = 1; attempt <= 2 && !nodeOk && !cancelled; attempt++) {
+                    try {
+                        for (List<String> cmd : distro.nodeInstallSteps()) {
+                            runInContainer(cmd, 69, 71);
+                        }
+                        nodeOk = NodeRuntime.isSupported(rootfs);
+                    } catch (Exception e) {
+                        if (cancelled) throw e;
+                        log("Alpine nodejs/npm 安装失败（第 " + attempt + " 次）: " + e.getMessage());
+                    }
+                }
+                if (!nodeOk) {
+                    throw new IOException("Alpine nodejs/npm 未就绪或不满足 " + NodeRuntime.REQUIRED_RANGE_TEXT);
+                }
+            } else {
+                log("Alpine apk Node.js 已满足版本要求，跳过");
+            }
+
+            // 4b. 编译工具链：0.4.0 核心运行库不依赖 node-pty 现场编译，失败只记警告不阻断 dsh 安装
+            if (!new File(rootfs, "usr/bin/g++").isFile()) {
+                stage("安装编译工具链（可选）", 74);
                 boolean toolchainOk = false;
                 for (int attempt = 1; attempt <= 2 && !toolchainOk && !cancelled; attempt++) {
                     try {
-                        // 上次安装尝试若被系统杀掉（切后台/清理任务），容器里的 apt-get
-                        // 会变孤儿继续持有 dpkg 锁，重试永远 "Could not get lock"——先清理
-                        killStaleAptProcesses();
-                        runInContainer(Arrays.asList("/usr/bin/apt-get",
-                                "-o", "DPkg::Lock::Timeout=180", "update"), 74, 78);
-                        checkCancelled();
-                        // 上次若在 dpkg 配置阶段被中断，直接 install 会报
-                        // "dpkg was interrupted"——先修复半配置状态（无可修复时返回 0）
-                        runInContainer(Arrays.asList("/usr/bin/dpkg", "--configure", "-a"), 78, 78);
-                        runInContainer(Arrays.asList("/usr/bin/apt-get",
-                                "-o", "DPkg::Lock::Timeout=180",
-                                "install", "-y", "--no-install-recommends", "python3", "make", "g++",
-                                "ca-certificates", "git"), 78, 82);
-                        toolchainOk = gxx.isFile();
+                        if (distro.isApt()) killStaleAptProcesses();
+                        List<List<String>> steps = distro.toolchainInstallSteps();
+                        for (int i = 0; i < steps.size(); i++) {
+                            runInContainer(steps.get(i), 74 + i, 82);
+                            checkCancelled();
+                        }
+                        toolchainOk = new File(rootfs, "usr/bin/g++").isFile();
                     } catch (Exception e) {
                         if (cancelled) throw e;
                         log("编译工具链安装失败（第 " + attempt + " 次）: " + e.getMessage());
                     }
                 }
                 if (!toolchainOk) {
-                    log("⚠ 编译工具链安装失败，已跳过。node-pty 会在服务启动时自动重试编译；"
-                            + "也可在网络好转后到设置里重置容器重装。");
+                    log("⚠ 编译工具链安装失败，仅记警告继续：dsh 0.4.0 核心运行不依赖 node-gyp 现场编译。");
                 }
             } else {
                 log("编译工具链已存在，跳过");
             }
 
-            // 5. 容器内安装 dsh，并把版本对齐到补丁包声明的 harness 版本。
-            // 容器里跑的是 npm 上的上游发行版，补丁包（assets/harness-overlay）只对
-            // 同一版本的包做过校验，所以这里宁可显式装成那个版本，也不跟着 npm
-            // 的 latest 漂——版本不一致时覆盖会被整包跳过。
+            // 5. 容器内安装并对齐 dsh 版本到覆盖层目标版本；bin 任一常见路径存在且版本一致才算就绪
             File overlayDir = extractHarnessOverlay();
             String targetVersion = HarnessOverlay.targetVersion(overlayDir);
-            String spec = targetVersion == null ? "@deepseek-ai/dsh" : "@deepseek-ai/dsh@" + targetVersion;
-            File dshBin = new File(rootfs, "opt/node/bin/dsh");
+            String spec = "@deepseek-ai/dsh@" + targetVersion;
             String installedVersion = HarnessOverlay.installedHarnessVersion(rootfs);
-            if (!dshBin.isFile() || (targetVersion != null && !targetVersion.equals(installedVersion))) {
-                if (dshBin.isFile()) {
+            String dshBin = NodeRuntime.dshBin(rootfs);
+            if (dshBin == null || !targetVersion.equals(installedVersion)) {
+                if (dshBin != null) {
                     stage("对齐 DeepSeek Harness 版本", 83);
-                    log("容器内 dsh " + installedVersion + " ≠ 补丁包目标 " + targetVersion + "，重装对齐");
+                    log("容器内 dsh " + installedVersion + " ≠ 目标 " + targetVersion + "，重装对齐");
                 } else {
                     stage("安装 DeepSeek Harness", 83);
+                    log("未找到 dsh bin，安装目标版本 " + targetVersion);
                 }
-                // 上次安装若被中断（杀进程/磁盘满），会留下半成品目录，
-                // npm 重命名时报 ENOTEMPTY 永远装不上——先清掉再装
-                File scopeDir = new File(rootfs, "opt/node/lib/node_modules/@deepseek-ai");
-                File[] stale = scopeDir.listFiles();
-                if (stale != null) {
-                    for (File f : stale) {
-                        if (f.getName().equals("dsh") || f.getName().startsWith(".dsh-")) {
-                            deleteRecursively(f);
+                String[] scopeRoots = {
+                        "opt/node/lib/node_modules/@deepseek-ai",
+                        "usr/local/lib/node_modules/@deepseek-ai",
+                        "usr/lib/node_modules/@deepseek-ai",
+                };
+                for (String scope : scopeRoots) {
+                    File scopeDir = new File(rootfs, scope);
+                    File[] stale = scopeDir.listFiles();
+                    if (stale != null) {
+                        for (File f : stale) {
+                            if (f.getName().equals("dsh") || f.getName().startsWith(".dsh-")) {
+                                deleteRecursively(f);
+                            }
                         }
                     }
                 }
-                runInContainer(Arrays.asList("/opt/node/bin/npm", "config", "set", "registry",
+                String npmBin = NodeRuntime.npmBin(rootfs);
+                runInContainer(Arrays.asList(npmBin, "config", "set", "registry",
                         prefs.getNpmRegistry()), 83, 85);
                 checkCancelled();
-                runInContainer(Arrays.asList("/opt/node/bin/npm", "install", "-g", spec), 85, 96);
+                runInContainer(Arrays.asList(npmBin, "install", "-g", spec), 85, 96);
             } else {
                 log("dsh 已安装且版本一致（" + installedVersion + "），跳过");
             }
 
-            // 5a. 用本仓库构建的补丁包覆盖 npm 装好的同名包：容器里的 dsh 来自
-            // npm 上游发行版，本仓库对 harness 的修复（如 dsh-fs-local 的
-            // createIfAbsent 无硬链接降级）只能靠覆盖带进容器。失败不阻断安装：
-            // 宁可继续用上游包，也不能让整个安装流程失败。
+            // 5a. 用本仓库构建的补丁包覆盖 npm 装好的同名包（按版本 + sha256 校验）
             applyHarnessOverlay(rootfs, overlayDir);
 
-            // 5b. 校验 node-pty 原生模块。npm 装 dsh 时 node-pty 要 node-gyp 现场编译，
-            // 编译失败（常见原因：nodejs.org 头文件下载被墙）会被当 optional 依赖
-            // 静默跳过、安装"成功"，但 dsh web 启动即崩（subprocess 插件加载
-            // pty.node 失败）。此步独立于上面的 install：已装坏的环境重跑安装时
-            // 也能修复；服务启动前 HarnessService 也会做同样的自检兜底。
+            // 5b. 老容器残留 node-pty 兼容自检；dsh 0.4.0 已移除 node-pty，找不到时 needsFix=false
             if (NodePtyFixer.needsFix(rootfs)) {
                 if (!new File(rootfs, "usr/bin/g++").isFile()) {
-                    // 工具链步骤已被跳过/失败：这里必然编译不过，不硬失败——
-                    // 服务启动前 HarnessService 会带工具链重试（网络恢复后自愈）
-                    log("⚠ 无编译工具链，跳过 node-pty 编译（服务启动时会自动重试）");
+                    log("⚠ 无编译工具链，跳过残留 node-pty 编译（不阻断 dsh 启动）");
                 } else {
                     stage("编译 node-pty 原生模块", 97);
-                    log("node-pty 缺少 pty.node，正在容器内重建…");
+                    log("检测到旧版 node-pty 缺少 pty.node，正在尝试重建…");
                     File installLog = new File(ProotRunner.baseDir(ctx), "install.log");
                     if (!NodePtyFixer.fix(ctx, installLog)) {
-                        throw new IOException("node-pty 原生模块重建失败，请到设置查看日志");
+                        log("⚠ node-pty 重建未成功（仅记警告，继续安装流程）");
+                    } else {
+                        log("node-pty 原生模块就绪");
                     }
-                    log("node-pty 原生模块就绪");
                 }
             }
 
             checkCancelled();
-            // 6. SSH 服务：本地终端（Termux / adb forward）连容器用
+            // 6. SSH 服务
             ensureSshServer(rootfs);
             checkCancelled();
             stage("完成", 100);
             prefs.setSetupDone(true);
             listener.onDone(true, null);
         } catch (Exception e) {
-            log("安装失败: " + e.getMessage());
-            listener.onDone(false, e.getMessage());
+            String message = e.getMessage() == null ? e.toString() : e.getMessage();
+            log("安装失败: " + message);
+            listener.onDone(false, message);
+        }
+    }
+
+    private static void writeDistroMarkers(File rootfs, DistroSpec distro) throws IOException {
+        Files.write(new File(rootfs, distro.getDistroMarkerName()).toPath(),
+                (distro.getId() + "\n").getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(rootfs, distro.getRootfsReadyMarkerName()).toPath(),
+                (distro.getId() + "\n").getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void writeDistroMarkersIfMissing(File rootfs, DistroSpec distro) throws IOException {
+        File marker = new File(rootfs, distro.getDistroMarkerName());
+        if (!marker.isFile()) {
+            Files.write(marker.toPath(), (distro.getId() + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+        File ready = new File(rootfs, distro.getRootfsReadyMarkerName());
+        if (!ready.isFile()) {
+            Files.write(ready.toPath(), (distro.getId() + "\n").getBytes(StandardCharsets.UTF_8));
         }
     }
 
@@ -426,30 +467,27 @@ public final class BootstrapInstaller {
      * host keys、/run/sshd、root 密码在每次启动 sshd 时确保（ProotRunner.startSshd）。
      */
     private void ensureSshServer(File rootfs) throws IOException, InterruptedException {
-        if (new File(rootfs, "usr/sbin/sshd").isFile()) {
+        if (ProotRunner.hasSshd(rootfs)) {
             log("SSH 服务已安装，跳过");
             return;
         }
+        DistroSpec distro = DistroSpec.forId(prefs.getDistro());
         stage("安装 SSH 服务", 97);
-        // 保底重试：失败重试一次，再失败则跳过（服务启动前还有
-        // ensureSshServerInstalled 兜底补装，不至于整个安装被拖死）
         for (int attempt = 1; attempt <= 2 && !cancelled; attempt++) {
             try {
-                // 与工具链安装同理：先清残留 apt 进程与 dpkg 半配置状态
-                killStaleAptProcesses();
-                runInContainer(Arrays.asList("/usr/bin/apt-get",
-                        "-o", "DPkg::Lock::Timeout=180", "update"), 97, 97);
-                runInContainer(Arrays.asList("/usr/bin/dpkg", "--configure", "-a"), 97, 97);
-                runInContainer(Arrays.asList("/usr/bin/apt-get",
-                        "-o", "DPkg::Lock::Timeout=180",
-                        "install", "-y", "--no-install-recommends", "openssh-server"), 97, 99);
-                return;
+                if (distro.isApt()) killStaleAptProcesses();
+                List<List<String>> steps = distro.opensshInstallSteps();
+                for (int i = 0; i < steps.size(); i++) {
+                    runInContainer(steps.get(i), 97, 99);
+                    checkCancelled();
+                }
+                if (ProotRunner.hasSshd(rootfs)) return;
             } catch (Exception e) {
                 if (cancelled) throw e;
                 log("SSH 服务安装失败（第 " + attempt + " 次）: " + e.getMessage());
             }
         }
-        log("⚠ SSH 服务安装失败，已跳过（服务启动时会自动重试补装）");
+        log("⚠ SSH 服务安装失败，已跳过（不影响 Web 服务，服务启动时还会自动补装）");
     }
 
     /**
@@ -457,7 +495,8 @@ public final class BootstrapInstaller {
      * 失败只影响 SSH，不影响 Web 服务。日志追加到 logFile。
      */
     public static void ensureSshServerInstalled(Context ctx, File logFile) {
-        if (new File(ProotRunner.rootfsDir(ctx), "usr/sbin/sshd").isFile()) return;
+        File rootfs = ProotRunner.rootfsDir(ctx);
+        if (ProotRunner.hasSshd(rootfs)) return;
         BootstrapInstaller installer = new BootstrapInstaller(ctx, new Listener() {
             @Override
             public void onStage(String stage, int percent) {
@@ -474,8 +513,9 @@ public final class BootstrapInstaller {
             }
         });
         try {
-            installer.ensureSshServer(ProotRunner.rootfsDir(ctx));
-            appendLog(logFile, "[ssh] openssh-server 补装完成");
+            installer.ensureSshServer(rootfs);
+            appendLog(logFile, ProotRunner.hasSshd(rootfs)
+                    ? "[ssh] openssh-server 补装完成" : "[ssh] openssh-server 仍未找到");
         } catch (Exception e) {
             appendLog(logFile, "[ssh] 安装失败（不影响 Web 服务）: " + e.getMessage());
         }
@@ -491,32 +531,88 @@ public final class BootstrapInstaller {
         }
     }
 
+        /** Fedora 官方源带 Anubis 反爬页，部分网络无法通过；换阿里云 baseurl 并保留原 GPG 校验与密钥。 */
+    private static void writeFedoraRepositories(File rootfs) throws IOException {
+        File repoDir = new File(rootfs, "etc/yum.repos.d");
+        if (!repoDir.isDirectory()) return;
+        File[] files = repoDir.listFiles((d, name) -> name.endsWith(".repo"));
+        if (files == null) return;
+        for (File f : files) {
+            String text = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            StringBuilder out = new StringBuilder();
+            String section = "";
+            boolean changed = false;
+            for (String line : text.split("\n", -1)) {
+                String trimmed = line.trim();
+                if (trimmed.startsWith("[") && trimmed.endsWith("]")) section = trimmed.substring(1, trimmed.length() - 1);
+                if (trimmed.startsWith("metalink=")) {
+                    if ("fedora".equals(section)) {
+                        out.append("baseurl=https://mirrors.aliyun.com/fedora/releases/43/Everything/aarch64/os/\n");
+                        changed = true;
+                    } else if ("updates".equals(section)) {
+                        out.append("baseurl=https://mirrors.aliyun.com/fedora/updates/43/Everything/aarch64/\n");
+                        changed = true;
+                    } else {
+                        out.append(line).append('\n');
+                    }
+                    continue;
+                }
+                if (trimmed.startsWith("#baseurl=") && ("fedora".equals(section) || "updates".equals(section))) {
+                    continue;
+                }
+                out.append(line).append('\n');
+            }
+            if (changed) {
+                Files.write(f.toPath(), out.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+private static void writeAlpineRepositories(File rootfs) throws IOException {
+        File apkDir = new File(rootfs, "etc/apk");
+        if (!apkDir.isDirectory() && !apkDir.mkdirs()) {
+            throw new IOException("无法创建 apk 配置目录: " + apkDir);
+        }
+        String repos = DistroSpec.ALPINE_MAIN_REPO + "\n" + DistroSpec.ALPINE_COMMUNITY_REPO + "\n";
+        Files.write(new File(apkDir, "repositories").toPath(), repos.getBytes(StandardCharsets.UTF_8));
+    }
+
     private void writeContainerConfig(File rootfs) throws IOException {
+        DistroSpec distro = DistroSpec.forId(prefs.getDistro());
         File etc = new File(rootfs, "etc");
         //noinspection ResultOfMethodCallIgnored
         etc.mkdirs();
         File resolv = new File(etc, "resolv.conf");
         String dns = "nameserver 223.5.5.5\nnameserver 8.8.8.8\n";
         Files.write(resolv.toPath(), dns.getBytes(StandardCharsets.UTF_8));
-        // apt 源（arm64 ports，中科大镜像），供安装 node-pty 编译工具链。
-        // 必须用 http 而非 https：全新 ubuntu-base rootfs 里还没有 CA 证书，
-        // https 握手直接失败（certificate is NOT trusted）→ 索引拉不到 →
-        // 连 ca-certificates 自己都装不上（鸡生蛋）。apt 完整性靠 InRelease
-        // 签名校验，http 是 Ubuntu 镜像的标准用法。
-        File sources = new File(etc, "apt");
-        //noinspection ResultOfMethodCallIgnored
-        sources.mkdirs();
-        String list = "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy main restricted universe multiverse\n"
-                + "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy-updates main restricted universe multiverse\n"
-                + "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy-security main restricted universe multiverse\n";
-        Files.write(new File(sources, "sources.list").toPath(), list.getBytes(StandardCharsets.UTF_8));
+        if (distro.isApt()) {
+            // apt 源用 http：全新 ubuntu-base 尚无 CA 证书，完整性由 InRelease 签名校验
+            File sources = new File(etc, "apt");
+            //noinspection ResultOfMethodCallIgnored
+            sources.mkdirs();
+            String list = "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy main restricted universe multiverse\n"
+                    + "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy-updates main restricted universe multiverse\n"
+                    + "deb http://mirrors.ustc.edu.cn/ubuntu-ports jammy-security main restricted universe multiverse\n";
+            Files.write(new File(sources, "sources.list").toPath(), list.getBytes(StandardCharsets.UTF_8));
+        } else if (distro.isApk()) {
+            // main 提供 nodejs 24.24.0，community 提供 npm 11.x，两个源缺一不可
+            writeAlpineRepositories(rootfs);
+        } else if (distro.isDnf()) {
+            writeFedoraRepositories(rootfs);
+        }
         //noinspection ResultOfMethodCallIgnored
         new File(rootfs, "mnt/sd").mkdirs();
         //noinspection ResultOfMethodCallIgnored
         new File(rootfs, "mnt/shared").mkdirs();
         //noinspection ResultOfMethodCallIgnored
         new File(rootfs, "root").mkdirs();
-        log("已写入 resolv.conf、apt 源与挂载点");
+        WorkspaceEnv.configure(rootfs);
+        try {
+            android.system.Os.chmod(new File(rootfs, "usr/local/bin/xdg-user-dir").getAbsolutePath(), 0755);
+        } catch (Exception ignored) {
+        }
+        log("已写入 resolv.conf、" + (distro.isApt() ? "apt 源" : distro.isApk() ? "apk main/community 源" : "Fedora 镜像源与网络配置")
+                + "、挂载点与默认工作区/xdg-user-dir");
     }
 
     /** 在容器里执行命令，日志实时回调，并解析 npm 进度粗略推进百分比。 */
@@ -713,7 +809,7 @@ public final class BootstrapInstaller {
         return pool + latest;
     }
 
-    /** 解析 Node v24 最新 linux-arm64 包地址。 */
+    /** 解析 Node latest-v24.x 最新 linux-arm64 包地址。 */
     private String resolveNodeUrl() throws IOException {
         String base = prefs.getNodeMirror();
         if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
@@ -738,70 +834,7 @@ public final class BootstrapInstaller {
      * @param stripComps 剥掉的顶层目录层数
      */
     private void extractTar(File archive, File dest, boolean gz, int stripComps) throws IOException {
-        InputStream fis = new BufferedInputStream(new FileInputStream(archive));
-        InputStream cis = gz ? new GzipCompressorInputStream(fis) : new XZCompressorInputStream(fis);
-        try (TarArchiveInputStream tar = new TarArchiveInputStream(cis)) {
-            TarArchiveEntry e;
-            while ((e = tar.getNextEntry()) != null) {
-                checkCancelled();
-                String name = e.getName();
-                String[] parts = name.split("/");
-                List<String> kept = new ArrayList<>();
-                for (String part : parts) {
-                    if (!part.isEmpty() && !part.equals(".")) kept.add(part);
-                }
-                if (kept.size() <= stripComps) continue;
-                String rel = String.join("/", kept.subList(stripComps, kept.size()));
-                if (rel.isEmpty() || rel.contains("..")) continue;
-                File out = new File(dest, rel);
-                if (e.isDirectory()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    out.mkdirs();
-                } else if (e.isSymbolicLink()) {
-                    String target = e.getLinkName();
-                    File parent = out.getParentFile();
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
-                    // 用相对路径文本文件无法保留符号链接语义，直接创建符号链接
-                    //noinspection ResultOfMethodCallIgnored
-                    out.delete();
-                    try {
-                        Files.createSymbolicLink(out.toPath(), new File(target).toPath());
-                    } catch (Exception ex) {
-                        // 某些文件系统不支持符号链接时跳过（proot --link2symlink 兜底）
-                        log("跳过符号链接: " + rel);
-                    }
-                } else if (e.isLink()) {
-                    File parent = out.getParentFile();
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
-                    File src = new File(dest, e.getLinkName());
-                    //noinspection ResultOfMethodCallIgnored
-                    out.delete();
-                    try {
-                        Files.createLink(out.toPath(), src.toPath());
-                    } catch (Exception ex) {
-                        log("跳过硬链接: " + rel);
-                    }
-                } else {
-                    File parent = out.getParentFile();
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
-                    try (OutputStream fos = new FileOutputStream(out)) {
-                        byte[] buf = new byte[64 * 1024];
-                        int n;
-                        while ((n = tar.read(buf)) != -1) {
-                            fos.write(buf, 0, n);
-                        }
-                    }
-                    int mode = e.getMode();
-                    if ((mode & 0100) != 0) {
-                        //noinspection ResultOfMethodCallIgnored
-                        out.setExecutable(true, true);
-                    }
-                }
-            }
-        }
+        RootfsExtractor.extract(archive, dest, stripComps, name -> checkCancelled());
     }
 
     /** deb = ar 包，取其中 data.tar.* 里的 bin/proot 与 libexec/proot/loader(32)。 */

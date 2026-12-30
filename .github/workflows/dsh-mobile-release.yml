@@ -1,0 +1,74 @@
+name: dsh-mobile release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (for example mobile-v1.0.44 or v1.0.44)'
+        required: true
+        type: string
+  push:
+    tags:
+      - 'mobile-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dsh-mobile-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK 36 packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Run offline repository gates
+        working-directory: ${{ github.workspace }}
+        run: |
+          node dsh-mobile/tools/verify-tool-scripts.mjs
+          node dsh-mobile/tools/verify-injected-selectors.mjs
+          node dsh-mobile/tools/verify-harness-overlay.mjs
+          node dsh-mobile/tools/verify-overlay-patch.mjs
+
+      - name: Assemble release APK
+        working-directory: ${{ github.workspace }}/dsh-mobile
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Run offline Java backend gate (after Gradle warms jars)
+        working-directory: ${{ github.workspace }}
+        run: node dsh-mobile/tools/verify-java-backend.mjs
+
+      - name: Publish fixed-name and versioned APK assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' dsh-mobile/app/build.gradle.kts | head -1)"
+          APK="dsh-mobile/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          mkdir -p release-dist
+          cp "$APK" "release-dist/dsh-mobile-${VER}.apk"
+          cp "$APK" release-dist/dsh-mobile.apk
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "dsh-mobile $RELEASE_TAG" \
+              --notes "DeepSeek Harness Mobile ${VER}（dsh 0.4.0-rc.2）"
+          fi
+          gh release upload "$RELEASE_TAG" \
+            release-dist/dsh-mobile.apk "release-dist/dsh-mobile-${VER}.apk" --clobber

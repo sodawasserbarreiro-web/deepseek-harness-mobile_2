@@ -53,3 +53,8 @@ native/system/test/bin/
 
 # Generated company-signed CUA release record.
 /packages/experimental/cua-macos/cua-helper.json
+
+# Mobile harness overlay payload is shipped in git (override the global lib/ ignore)
+!dsh-mobile/app/src/main/assets/harness-overlay/**/lib/
+!dsh-mobile/app/src/main/assets/harness-overlay/**/lib/**
+!dsh-mobile/app/src/main/assets/harness-overlay/**

@@ -41,8 +41,8 @@ public class HarnessService extends Service {
     private ExecutorService executor;
     private PowerManager.WakeLock wakeLock;
     private volatile boolean wantRun;
-    /** 本服务进程是否还没尝试过把容器内 dsh 对齐到补丁包目标版本。 */
-    private boolean alignAttempted = true;
+    /** 每个服务进程只尝试一次把容器内 dsh 对齐到补丁包目标版本。 */
+    private boolean alignAttempted = false;
 
     public static boolean isRunning() {
         return running && process != null && process.isAlive();
@@ -120,6 +120,11 @@ public class HarnessService extends Service {
                 // 先起 Web：容器 SSH 要 apt 装 openssh，网络差时可能耗时数十秒甚至
                 // 失败重试，绝不能挡在 Web 关键路径前（否则界面迟迟进不去）。
                 webAuthUrl = null;
+                try {
+                    WorkspaceEnv.configure(ProotRunner.rootfsDir(this));
+                } catch (Exception we) {
+                    appendServiceLog(log, "WorkspaceEnv 配置失败（继续启动）: " + we);
+                }
                 process = ProotRunner.startWeb(this, port);
                 running = true;
                 final Process p = process;
@@ -198,9 +203,8 @@ public class HarnessService extends Service {
                 }
                 String auth = ProotRunner.extractAuthUrl(line, port);
                 if (auth != null) webAuthUrl = auth;
-                // dsh 0.1.5 插件加载失败会整树失败：
-                //   failed to import loader entry <id> (<pkg>): ...
-                // 记下包名，进程退出后隔离它。
+                // 老格式插件加载失败行 failed to import loader entry <id> (<pkg>)；
+                // dsh 0.4.0 改为 logger.error 原生错误文案，不匹配本正则也不会误隔离正常插件。
                 java.util.regex.Matcher m = BROKEN_PLUGIN.matcher(line);
                 if (m.find()) brokenPlugin = m.group(1);
             }
@@ -260,22 +264,29 @@ public class HarnessService extends Service {
      * <p>容器内的 {@code @deepseek-ai/dsh} 来自 npm，用户重装或升级它之后覆盖就失效
      * 了；这里在每次启动前检查内容哈希，不一致才重新覆盖（一致时零写入）。
      *
-     * <p>dsh 0.2.2 要求 Node 24.9+，已有容器先升级 Node，再对齐 dsh（联网 npm
-     * 装包，只在本服务进程里尝试一次），最后走哈希覆盖。
+     * <p>Node 要求 ^24.22.3 || >=26.13.1：已有容器先确保 Node 可用，每个服务进程尝试一次
+     * 对齐 dsh 版本（版本不一致或 dsh bin 缺失时 npm 安装），随后照常走哈希覆盖自愈。
      *
      * @param logFile 追加写覆盖摘要的服务日志
      */
     private void ensureHarnessOverlay(File logFile) {
         try {
-            if (!BootstrapInstaller.ensureNode24(this, logFile)) return;
+            if (!BootstrapInstaller.ensureNode24(this, logFile)) {
+                appendServiceLog(logFile, "Node 检查/升级未就绪，继续尝试覆盖层自愈");
+            }
             File overlayDir = HarnessOverlayAssets.extract(this, new File(getCacheDir(), "harness-overlay"));
             File rootfs = ProotRunner.rootfsDir(this);
             String targetVersion = HarnessOverlay.targetVersion(overlayDir);
-            if (alignAttempted && targetVersion != null
-                    && !targetVersion.equals(HarnessOverlay.installedHarnessVersion(rootfs))) {
-                alignAttempted = false;
-                updateNotification("正在对齐容器内 dsh 到 " + targetVersion + "…");
-                BootstrapInstaller.alignHarnessVersion(this, targetVersion, logFile);
+            if (!alignAttempted) {
+                alignAttempted = true;
+                String current = HarnessOverlay.installedHarnessVersion(rootfs);
+                if (!targetVersion.equals(current) || NodeRuntime.dshBin(rootfs) == null) {
+                    updateNotification("正在对齐容器内 dsh 到 " + targetVersion + "…");
+                    boolean aligned = BootstrapInstaller.alignHarnessVersion(this, targetVersion, logFile);
+                    appendServiceLog(logFile, "版本对齐尝试结果=" + aligned + "（失败不影响后续哈希自愈）");
+                } else {
+                    appendServiceLog(logFile, "dsh 已安装且版本一致（" + current + "）");
+                }
             }
             if (!HarnessOverlay.needsApply(rootfs, overlayDir)) return;
             updateNotification("正在应用本仓库补丁包…");
@@ -311,7 +322,7 @@ public class HarnessService extends Service {
     /** 启动容器内 sshd：老容器没有就先联网补装（失败不影响 Web 服务）。 */
     private void startSshd(Prefs prefs, File log) {
         BootstrapInstaller.ensureSshServerInstalled(this, log);
-        if (!new File(ProotRunner.rootfsDir(this), "usr/sbin/sshd").isFile()) return;
+        if (!ProotRunner.hasSshd(ProotRunner.rootfsDir(this))) return;
         if (sshdProcess != null && sshdProcess.isAlive()) return;
         try {
             sshdProcess = ProotRunner.startSshd(this, prefs.getSshPort(), log);

@@ -109,30 +109,31 @@ public class MainActivity extends Activity {
                 while ((n = in.read(chunk)) != -1) buf.write(chunk, 0, n);
                 in.close();
                 c.disconnect();
-                org.json.JSONObject j = new org.json.JSONObject(buf.toString("UTF-8"));
-                String tag = j.optString("tag_name", "");
-                String notes = j.optString("body", "");
-                handler.post(() -> maybeShowUpdate(tag, notes));
+                ReleaseAssetPicker.Release release =
+                        ReleaseAssetPicker.parseRelease(buf.toString("UTF-8"));
+                handler.post(() -> maybeShowUpdate(release.tagName, release.body, release.downloadUrl));
             } catch (Exception ignored) {
                 // 断网/GitHub 不可达：静默跳过，不影响使用
             }
         }, "dsh-update-check").start();
     }
 
-    private void maybeShowUpdate(String tag, String notes) {
-        if (isFinishing() || tag.isEmpty()) return;
-        String latest = tag.startsWith("v") ? tag.substring(1) : tag;
+    private void maybeShowUpdate(String tag, String notes, String downloadUrl) {
+        if (isFinishing() || tag == null || tag.isEmpty()) return;
+        String latest = tag.startsWith("mobile-v") ? tag.substring(8)
+                : tag.startsWith("v") ? tag.substring(1) : tag;
         if (compareVersion(latest, currentVersion()) <= 0) return;
         String body = notes == null ? "" : notes.trim();
         if (body.length() > 500) body = body.substring(0, 500) + "…";
+        final String targetUrl = downloadUrl != null && !downloadUrl.isEmpty()
+                ? downloadUrl : ReleaseAssetPicker.LATEST_RELEASE_URL;
         new android.app.AlertDialog.Builder(this)
                 .setTitle("发现新版本 " + tag)
                 .setMessage(body.isEmpty() ? "当前 v" + currentVersion() + "，可更新到 " + tag + "。" : body)
                 .setPositiveButton("立即更新", (d, w) -> {
                     try {
-                        // 固定名资产直链，浏览器下载后用户手动安装
                         startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse("https://github.com/Ajwyunsx/deepseek-harness-mobile/releases/latest/download/dsh-mobile.apk")));
+                                android.net.Uri.parse(targetUrl)));
                     } catch (Exception e) {
                         android.widget.Toast.makeText(this, "无法打开下载链接", android.widget.Toast.LENGTH_SHORT).show();
                     }
@@ -464,8 +465,8 @@ public class MainActivity extends Activity {
                 if (isFinishing()) return;
                 if (ok) {
                     splashStatus.setText("正在加载界面…");
-                    // 认证 cookie 由 CookieMinter 直接从容器内持久签名密钥自签，
-                    // 不依赖抓取 dsh web 的 stdout；loadMainUrl 内部会等密钥就绪。
+                    // 优先用实时抓取的 token URL 交换正式 cookie（过 0.4.0 登录账本），
+                    // 拿不到 token 时回退 CookieMinter 自签；loadMainUrl 内部会等 HTTP 200。
                     loadMainUrl(authenticatedUrl());
                 } else {
                     splashStatus.setText("等待超时。请到设置查看日志，或点“重新安装”。");
@@ -477,8 +478,7 @@ public class MainActivity extends Activity {
     /**
      * dsh 0.1.5 起 Web 入口带 token 鉴权：进程启动时打印
      * `dsh web: http://127.0.0.1:<port>/?token=<随机值>`，根路径无 token/无
-     * 有效 cookie 直接 401。首选 {@link CookieMinter} 自签 cookie；此处提供
-     * 认证 URL 作为回退（HarnessService 实时抓取的优先，日志兜底）。
+     * 有效 cookie 直接 401。优先返回实时抓取的带 token URL 供交换正式 Cookie。
      *
      * @return 带 token 的认证 URL；没有则 {@code null}。
      */
@@ -518,9 +518,8 @@ public class MainActivity extends Activity {
      * 开始应答「已鉴权的根路径」（HTTP 200）后再加载——容器与插件树装配需要一个
      * 过程，过早加载会撞上 401/连接失败，也就是用户看到的长时间转圈。
      *
-     * <p>cookie 首选 {@link CookieMinter} 自签（读容器内持久签名密钥）；密钥未
-     * 落盘时宽限重试，仍拿不到则回退 token 交换/裸加载。全过程在后台线程，绝不
-     * 阻塞主线程；无论成败都写一份诊断到共享存储。
+     * <p>优先 token URL 交换正式 Cookie 并验证根路径 HTTP 200（满足 0.4.0 登录账本）；
+     * 拿不到 token URL 时回退 {@link CookieMinter} 自签。全过程在后台线程。
      */
     private void loadMainUrl(String authUrl) {
         loadAttempts++;
@@ -529,61 +528,72 @@ public class MainActivity extends Activity {
             StringBuilder dbg = new StringBuilder();
             dbg.append("version=").append(currentVersion()).append('\n');
             dbg.append("port=").append(port).append('\n');
-            for (File f : CookieMinter.candidates(MainActivity.this)) {
-                byte[] sec = CookieMinter.readSecret(f);
-                if (!f.isFile() && sec == null) continue;
-                dbg.append("cred ").append(f.getAbsolutePath())
-                        .append(" exists=").append(f.isFile())
-                        .append(" secret=").append(sec == null ? "null" : (sec.length + "B"))
-                        .append('\n');
-            }
 
-            // 等「带 cookie 的根路径」返回 200：密钥可能尚未落盘、dsh 可能还在
-            // 装配插件树。期间持续重签 cookie 并探测，直到就绪或超时（120s）。
+            // 0.4.0 有 BrowserLoginLedger 准入：优先用 token URL 做 303 交换登记登录并拿正式 Cookie；
+            // 只有拿不到 token URL（或长时间交换未果）才回退 CookieMinter 自签。
             String cookie = null;
+            String exchangedForToken = null;
+            boolean cookieVerified = false;
             int lastStatus = -1;
-            long deadline = System.currentTimeMillis() + 120_000;
+            long startAt = System.currentTimeMillis();
+            long deadline = startAt + 120_000;
             while (!stopPolling && System.currentTimeMillis() < deadline) {
-                if (cookie == null) cookie = CookieMinter.mint(MainActivity.this, port);
-                if (cookie == null) {
-                    // 密钥还没出现：退而求其次，先探一次裸根路径
-                    lastStatus = httpStatus(root, null);
-                } else {
-                    lastStatus = httpStatus(root, cookie);
-                    if (lastStatus == 401) {
-                        // 带 cookie 仍 401：多半是服务/密钥尚未就绪，重签再试
-                        cookie = null;
+                String tokenUrl = currentTokenUrl(authUrl);
+                if (tokenUrl != null) {
+                    if (cookie == null && !tokenUrl.equals(exchangedForToken)) {
+                        String exchanged = exchangeTokenForCookie(tokenUrl);
+                        exchangedForToken = tokenUrl;
+                        if (exchanged != null) cookie = exchanged;
                     }
-                }
-                if (lastStatus == 200) break;
-                // token 交换回退：仅当完全拿不到密钥时尝试
-                if (cookie == null && authUrl != null) {
-                    String c = exchangeTokenForCookie(authUrl);
-                    if (c != null) cookie = c;
+                    if (cookie != null) {
+                        lastStatus = httpStatus(root, cookie);
+                        cookieVerified = lastStatus == 200;
+                        if (cookieVerified) break;
+                    }
+                    // token 交换长期未成功（超过 30s）时允许自签 cookie 兜底，避免卡启动屏
+                    if (cookie == null && System.currentTimeMillis() - startAt > 30_000) {
+                        String minted = CookieMinter.mint(MainActivity.this, port);
+                        if (minted != null) {
+                            int mintStatus = httpStatus(root, minted);
+                            if (mintStatus == 200) {
+                                cookie = minted;
+                                lastStatus = 200;
+                                cookieVerified = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    if (cookie == null) cookie = CookieMinter.mint(MainActivity.this, port);
+                    if (cookie != null) {
+                        lastStatus = httpStatus(root, cookie);
+                        if (lastStatus == 200) {
+                            cookieVerified = true;
+                            break;
+                        }
+                        if (lastStatus == 401 || lastStatus == 403) cookie = null;
+                    } else {
+                        lastStatus = httpStatus(root, null);
+                    }
                 }
                 try {
                     Thread.sleep(1000);
                 } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     break;
                 }
             }
             dbg.append("lastStatus=").append(lastStatus)
+                    .append(" cookieVerified=").append(cookieVerified)
+                    .append(" tokenMode=").append(currentTokenUrl(authUrl) != null)
                     .append(" cookie=").append(cookie != null)
-                    .append(" liveAuthUrl=").append(HarnessService.getWebAuthUrl())
                     .append('\n');
 
-            final String c = cookie;
-            // 同时为 localhost 与 127.0.0.1 两个 authority 各签一枚（cookie 名与
-            // 签名都绑定 authority），写进 CookieManager，规避个别 WebView 对 IP
-            // 字面量 cookie 的挑剔。
-            byte[] secret = CookieMinter.findSecret(MainActivity.this);
-            final String cLocal = secret == null ? null : CookieMinter.sign(secret, "localhost:" + port);
+            final String c = cookieVerified ? cookie : null;
             handler.post(() -> {
                 if (isFinishing()) return;
                 if (c != null) {
                     android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
-                    if (cLocal != null) cm.setCookie("http://localhost:" + port + "/", cLocal);
-                    // 异步落盘成功后再加载，避免 loadUrl 抢在 setCookie 之前
                     cm.setCookie(root, c, value -> {
                         cm.flush();
                         handler.post(() -> {
@@ -598,6 +608,11 @@ public class MainActivity extends Activity {
         }, "dsh-cookie-load").start();
     }
 
+    private String currentTokenUrl(String fallbackAuthUrl) {
+        String live = HarnessService.getWebAuthUrl();
+        if (live != null && live.contains("token=")) return live;
+        return fallbackAuthUrl != null && fallbackAuthUrl.contains("token=") ? fallbackAuthUrl : null;
+    }
 
     /** 直接请求根路径并返回 HTTP 状态码（可选带上 Cookie 头）；异常返回负值。 */
     private int httpStatus(String url, String cookie) {
@@ -657,8 +672,9 @@ public class MainActivity extends Activity {
             conn.setInstanceFollowRedirects(false);
             int code = conn.getResponseCode();
             if (code < 300 || code >= 400) return null;
-            for (java.util.Map.Entry<String, java.util.List<String>> e
-                    : conn.getHeaderFields().entrySet()) {
+            java.util.Map<String, java.util.List<String>> headers = conn.getHeaderFields();
+            if (headers == null) return null;
+            for (java.util.Map.Entry<String, java.util.List<String>> e : headers.entrySet()) {
                 if (e.getKey() == null || !"Set-Cookie".equalsIgnoreCase(e.getKey())) continue;
                 for (String v : e.getValue()) {
                     if (v == null || v.isEmpty()) continue;
@@ -720,6 +736,17 @@ public class MainActivity extends Activity {
             return false;
         } finally {
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (webView != null) webView.requestLayout();
+        if (handler != null && injector != null) {
+            handler.postDelayed(() -> {
+                if (!isFinishing() && webView != null) injector.inject(webView);
+            }, 300);
         }
     }
 

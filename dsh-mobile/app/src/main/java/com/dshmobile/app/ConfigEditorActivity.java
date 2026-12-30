@@ -20,7 +20,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 /**
- * dsh 配置文件（容器内 /home/dsh/.dsh/settings.yaml）的原生编辑器。
+ * dsh 用户 patch 配置（dsh 0.4+ 为 /home/dsh/.dsh/cordis.patch.yml，旧版回退 settings.yaml）的原生编辑器。
  * dsh web 桌面的「打开配置文件」调 xdg-open/编辑器，容器里没有必然失败；
  * 网页侧由 inject.js 拦截按钮点击改走 JS 桥打开本页面。
  * dsh-settings-file 用 chokidar 监听该文件，保存后自动热加载，无需重启服务。
@@ -35,7 +35,10 @@ public class ConfigEditorActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        configFile = new File(ProotRunner.homeDir(this), ".dsh/settings.yaml");
+        File home = ProotRunner.homeDir(this);
+        File patchFile = new File(home, ".dsh/cordis.patch.yml");
+        File legacyFile = new File(home, ".dsh/settings.yaml");
+        configFile = (patchFile.isFile() || !legacyFile.isFile()) ? patchFile : legacyFile;
         buildUi();
         loadFile();
     }
@@ -99,7 +102,11 @@ public class ConfigEditorActivity extends Activity {
     private void loadFile() {
         if (!configFile.isFile()) {
             // 文件不存在时给一份带注释的空文档（dsh 的 prepareDocument 也是给空文件）
-            editor.setText("# dsh settings\n# 命名空间配置项见设置弹窗；保存后 dsh 自动热加载。\n");
+            if ("cordis.patch.yml".equals(configFile.getName())) {
+                editor.setText("# dsh user patch layer (cordis.patch.yml) — YAML list of patch entries\n[]\n");
+            } else {
+                editor.setText("# dsh settings\n# 命名空间配置项见设置弹窗。\n");
+            }
             status.setText("文件尚不存在，保存时创建");
             return;
         }
@@ -119,7 +126,7 @@ public class ConfigEditorActivity extends Activity {
         try {
             File dir = configFile.getParentFile();
             if (dir != null) dir.mkdirs();
-            File tmp = new File(configFile.getParentFile(), "settings.yaml.tmp");
+            File tmp = new File(configFile.getParentFile(), configFile.getName() + ".tmp");
             FileOutputStream out = new FileOutputStream(tmp);
             out.write(editor.getText().toString().getBytes(StandardCharsets.UTF_8));
             out.getFD().sync();
@@ -127,7 +134,7 @@ public class ConfigEditorActivity extends Activity {
             if (!tmp.renameTo(configFile)) {
                 throw new IOException("rename failed");
             }
-            status.setText("已保存（dsh 自动热加载，无需重启）");
+            status.setText("已保存（热加载未生效时可重启服务）");
             Toast.makeText(this, "配置已保存", Toast.LENGTH_SHORT).show();
         } catch (IOException e) {
             status.setText("保存失败：" + e.getMessage());

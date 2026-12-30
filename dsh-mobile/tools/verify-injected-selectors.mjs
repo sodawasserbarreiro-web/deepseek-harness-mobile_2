@@ -2,43 +2,32 @@
 /**
  * Gate for the Android injector's DOM assumptions.
  *
- * mobile.css and inject.js target the dsh Web UI through `[class*="_xxx"]`
- * fragments and `[data-*]` attributes, because the built class names carry a
- * CSS-module hash. Those names are the upstream client's, so an upstream sync can
- * silently turn every injected rule into dead CSS — the UI still loads, it just
- * stops adapting to a phone.
+ * By default this runs offline against the upstream source snapshots in
+ * dsh-mobile/tools/selector-snapshot/. Set DSH_SELECTOR_SRC_ROOTS (delimited by
+ * path.delimiter, e.g. ':' on Linux) to add merged upstream source roots on top
+ * of the snapshot when verifying a full source checkout.
  *
- * This checks each fragment the injector relies on against the merged client
- * sources and fails when one no longer exists. Run it after every upstream
- * merge; a fragment that legitimately disappeared must be fixed or deleted from
- * the injector in the same commit.
- *
- * Usage: node dsh-mobile/tools/verify-injected-selectors.mjs
+ * Usage:
+ *   node dsh-mobile/tools/verify-injected-selectors.mjs
+ *   DSH_SELECTOR_SRC_ROOTS=packages/client:apps/web/src node dsh-mobile/tools/verify-injected-selectors.mjs
  */
-import { readdir, readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const repoRoot = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..')
 const injectorDir = join(repoRoot, 'dsh-mobile', 'app', 'src', 'main', 'assets')
-const clientRoots = ['packages/client', 'apps/web/src', 'packages/ui']
+const snapshotDir = join(repoRoot, 'dsh-mobile', 'tools', 'selector-snapshot')
 
-/** Client sources that carry the class names and data attributes at runtime. */
-async function collectClientBlob() {
-  const chunks = []
-  for (const root of clientRoots) {
-    const absolute = join(repoRoot, root)
-    const files = await listFiles(absolute).catch(() => [])
-    for (const file of files) {
-      if (/\.(css|ts|tsx)$/.test(file) && !/[\\/](tests?|node_modules)[\\/]/.test(file) && !/\.(spec|e2e)\./.test(file)) {
-        chunks.push(await readFile(file, 'utf8'))
-      }
-    }
+async function pathExists(p) {
+  try {
+    await stat(p)
+    return true
+  } catch {
+    return false
   }
-  return chunks.join('\n')
 }
 
-/** Recursively list files under a directory. */
 async function listFiles(root) {
   const found = []
   for (const entry of await readdir(root, { withFileTypes: true })) {
@@ -47,6 +36,28 @@ async function listFiles(root) {
     else if (entry.isFile()) found.push(absolute)
   }
   return found
+}
+
+/** Snapshot sources plus any caller-supplied DSH_SELECTOR_SRC_ROOTS directories. */
+async function collectClientBlob() {
+  const roots = [snapshotDir]
+  const extra = process.env.DSH_SELECTOR_SRC_ROOTS || ''
+  for (const entry of extra.split(delimiter).map(s => s.trim()).filter(Boolean)) {
+    roots.push(resolve(repoRoot, entry))
+  }
+  const chunks = []
+  let snapshotCount = 0
+  for (const root of roots) {
+    if (!await pathExists(root)) continue
+    const files = await listFiles(root).catch(() => [])
+    for (const file of files) {
+      if (/\.(css|ts|tsx|js|mjs)$/.test(file) && !/[\\/](node_modules|\.git)[\\/]/.test(file) && !/\.(spec|e2e)\./.test(file)) {
+        chunks.push(await readFile(file, 'utf8'))
+        if (root === snapshotDir) snapshotCount += 1
+      }
+    }
+  }
+  return { blob: chunks.join('\n'), roots, snapshotCount }
 }
 
 /** Every `[class*="_fragment"]` fragment and `[data-attribute]` the injector uses. */
@@ -62,34 +73,37 @@ async function collectInjectorSelectors() {
 }
 
 /**
- * Attributes the injector writes itself. They are not part of the client DOM, so
- * their absence from the client sources says nothing — `data-dsh-tip-armed` is
- * set by inject.js on each tooltip it has already handled.
+ * Attributes the injector writes itself. Their absence from upstream sources
+ * says nothing about upstream compatibility.
  */
-const INJECTOR_OWNED_ATTRIBUTES = new Set(['data-dsh-tip-armed'])
+const INJECTOR_OWNED_ATTRIBUTES = new Set([
+  'data-dsh-tip-armed',
+  'data-dsh-mobile-compensated',
+])
 
-const blob = await collectClientBlob()
-if (blob.length === 0) {
-  console.error('FATAL: no client sources scanned — are the package paths still correct?')
+const { blob, roots, snapshotCount } = await collectClientBlob()
+if (blob.length === 0 || snapshotCount === 0) {
+  console.error('FATAL: no upstream snapshot sources scanned — check dsh-mobile/tools/selector-snapshot/')
   process.exit(2)
 }
 const { classFragments, dataAttributes } = await collectInjectorSelectors()
 const clientAttributes = dataAttributes.filter(attribute => !INJECTOR_OWNED_ATTRIBUTES.has(attribute))
 
 const missing = []
-console.log(`scanning ${classFragments.length} class fragment(s) and ${clientAttributes.length} client data attribute(s)`
-  + ` (${dataAttributes.length - clientAttributes.length} injector-owned skipped)`)
+console.log(`scanning ${snapshotCount} snapshot source file(s)${roots.length > 1 ? ` + ${roots.length - 1} extra root(s)` : ''}; ` +
+  `${classFragments.length} class fragment(s) and ${clientAttributes.length} client data attribute(s)` +
+  ` (${dataAttributes.length - clientAttributes.length} injector-owned skipped)`)
 for (const fragment of classFragments) {
-  if (!blob.includes(fragment)) missing.push(`class fragment "${fragment}"`)
+  if (!blob.includes(fragment)) missing.push(`class fragment "_${fragment}"`)
 }
 for (const attribute of clientAttributes) {
   if (!blob.includes(attribute)) missing.push(`data attribute "${attribute}"`)
 }
 
 if (missing.length > 0) {
-  console.error(`injected selectors no longer match the client DOM (${missing.length}):`)
+  console.error(`injected selectors no longer match the upstream DOM (${missing.length}):`)
   for (const entry of missing) console.error(`  - ${entry}`)
   console.error('Fix or delete the injected rule in dsh-mobile/app/src/main/assets/{mobile.css,inject.js}.')
   process.exit(1)
 }
-console.log('injected selectors: all fragments and attributes still present in the merged client sources')
+console.log('injected selectors: all fragments and attributes present in the 0.4.0-rc.2 upstream snapshot')

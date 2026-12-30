@@ -1,0 +1,15 @@
+@deepseek-ai/dsh-client-ui-layout 0.4.0-rc.2
+@deepseek-ai/dsh-client-ui-conversation 0.4.0-rc.2
+@deepseek-ai/dsh-client-ui-sidebar 0.4.0-rc.2
+@deepseek-ai/dsh-client-ui-workspace 0.4.0-rc.2
+@deepseek-ai/dsh-client-ui-chat 0.4.0-rc.2
+
+Snapshot files (verbatim from npm package src/):
+AppFrame.tsx                  <- ex-dsh-client-ui-layout/package/src/client/AppFrame.tsx
+AppFrame.module.css           <- ex-dsh-client-ui-layout/package/src/client/AppFrame.module.css
+ConversationContent.tsx       <- ex-dsh-client-ui-conversation/package/src/client/skeleton/ConversationContent.tsx
+ConversationRoot.module.css   <- ex-dsh-client-ui-conversation/package/src/client/skeleton/ConversationRoot.module.css
+InputBar.module.css           <- ex-dsh-client-ui-conversation/package/src/client/skeleton/InputBar.module.css
+SidebarRoot.tsx               <- ex-dsh-client-ui-sidebar/package/src/client/SidebarRoot.tsx
+Rows.tsx                      <- ex-dsh-client-ui-workspace/package/src/client/rows/Rows.tsx
+ChatView.module.css           <- ex-dsh-client-ui-chat/package/src/client/chat/ChatView.module.css

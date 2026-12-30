@@ -15,13 +15,14 @@ public final class Prefs {
     public static final String KEY_SSH_PORT = "ssh_port";
     public static final String KEY_SSH_PASSWORD = "ssh_password";
     public static final String KEY_SETUP_DONE = "setup_done";
+    public static final String KEY_DISTRO = "distro";
+    public static final String KEY_CUSTOM_ROOTFS = "custom_rootfs";
 
     public static final int DEFAULT_SSH_PORT = 8022;
 
     // 默认走国内镜像（中科大 USTC）：rootfs/Node/Termux 池都有对应目录。
     // npm registry USTC 没有镜像，用 npmmirror（原淘宝源）。
-    public static final String DEFAULT_ROOTFS_URL =
-            "https://mirrors.ustc.edu.cn/ubuntu-cdimage/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-arm64.tar.gz";
+    public static final String DEFAULT_ROOTFS_URL = DistroSpec.UBUNTU_ROOTFS_URL;
     public static final String DEFAULT_NODE_MIRROR = "https://mirrors.ustc.edu.cn/node";
     public static final String DEFAULT_NPM_REGISTRY = "https://registry.npmmirror.com";
     public static final int DEFAULT_PORT = 3080;
@@ -53,11 +54,33 @@ public final class Prefs {
     }
 
     public String getRootfsUrl() {
-        return sp.getString(KEY_ROOTFS_URL, DEFAULT_ROOTFS_URL);
+        return sp.getString(KEY_ROOTFS_URL, DistroSpec.forId(getDistro()).getDefaultRootfsUrl());
     }
 
+    /** 用户手动修改 rootfs URL；与当前发行版默认 URL 不同则标记为自定义。 */
     public void setRootfsUrl(String url) {
-        sp.edit().putString(KEY_ROOTFS_URL, url).apply();
+        String def = DistroSpec.forId(getDistro()).getDefaultRootfsUrl();
+        boolean custom = url != null && !url.equals(def);
+        sp.edit().putString(KEY_ROOTFS_URL, url)
+                .putBoolean(KEY_CUSTOM_ROOTFS, custom).apply();
+    }
+
+    public boolean isCustomRootfs() {
+        return sp.getBoolean(KEY_CUSTOM_ROOTFS, false);
+    }
+
+    public String getDistro() {
+        return DistroSpec.forId(sp.getString(KEY_DISTRO, DistroSpec.ID_UBUNTU)).getId();
+    }
+
+    /** 切换发行版；未自定义 rootfs URL 时同步为新发行版的默认 URL。 */
+    public void setDistro(String distroId) {
+        DistroSpec spec = DistroSpec.forId(distroId);
+        SharedPreferences.Editor editor = sp.edit().putString(KEY_DISTRO, spec.getId());
+        if (!sp.getBoolean(KEY_CUSTOM_ROOTFS, false)) {
+            editor.putString(KEY_ROOTFS_URL, spec.getDefaultRootfsUrl());
+        }
+        editor.apply();
     }
 
     public String getNodeMirror() {

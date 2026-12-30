@@ -9,8 +9,10 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -18,9 +20,9 @@ import java.util.regex.Pattern;
  * 用本仓库构建的 harness 包覆盖容器内 npm 装好的同名包。
  *
  * <p>容器里的 {@code @deepseek-ai/dsh} 是从 npm 装的上游发行版，本仓库对 harness
- * 源码的修复（例如 {@code dsh-fs-local} 的 createIfAbsent 无硬链接降级）不会随
- * APK 进入容器。这里把 {@code assets/harness-overlay/} 里随 APK 携带的、由本仓库
- * 构建的同名同版本包覆盖到已安装目录，使这些修复在设备上生效。
+ * 源码的修复（例如无硬链接文件系统上的写入降级）不会随 APK 进入容器。这里把
+ * {@code assets/harness-overlay/} 里随 APK 携带的、由本仓库构建的同名同版本包
+ * 覆盖到已安装目录，使这些修复在设备上生效。
  *
  * <p>覆盖<b>按版本匹配</b>：安装到的包版本必须与清单记录的版本一致，否则整个包
  * 跳过并在摘要里说明原因（宁可保留上游行为，也不装出一个版本错配的树）。每个文件
@@ -32,30 +34,30 @@ import java.util.regex.Pattern;
  */
 public final class HarnessOverlay {
 
-    /**
-     * 覆盖层清单文件名，由 dsh-mobile/tools/build-harness-overlay.mjs 生成。
-     */
+    /** 覆盖层针对的默认 harness 版本（资产版本文件缺失时的回退）。 */
+    public static final String DEFAULT_TARGET_VERSION = "0.4.0-rc.2";
+
+    /** 覆盖层清单文件名，由 dsh-mobile/tools/build-harness-overlay.mjs 生成。 */
     private static final String MANIFEST_NAME = "manifest.tsv";
 
     /** 覆盖层目标 harness 版本，由同一个生成脚本写出。 */
     private static final String VERSION_NAME = "harness-version.txt";
 
-    /** 容器内 CLI 包相对 rootfs 的路径，其版本即容器里跑的 harness 版本。 */
-    private static final String CLI_PACKAGE = "opt/node/lib/node_modules/@deepseek-ai/dsh";
-
-    /**
-     * 已安装包可能出现的两处位置。Node 从 CLI 包内部开始向上解析模块，因此
-     * {@code @deepseek-ai/dsh/node_modules/} 下那份优先于 npm 提升到顶层的那份；
-     * 两处都存在时两份都覆盖，避免依赖实际解析到哪一份。
-     */
-    private static final String[] PACKAGE_ROOTS = {
-            "opt/node/lib/node_modules/@deepseek-ai/dsh/node_modules",
+    /** 容器内全局 node_modules 候选根（/opt/node、/usr/local、/usr）。 */
+    private static final String[] MODULE_ROOTS = {
             "opt/node/lib/node_modules",
+            "usr/local/lib/node_modules",
+            "usr/lib/node_modules",
     };
 
-    /** 取 package.json 里第一个 version 字段（顶层键，位于文件开头）。 */
+    private static final String CLI_PACKAGE_NAME = "@deepseek-ai/dsh";
+    private static final int SEARCH_MAX_DEPTH = 6;
+
+    /** 取 package.json 里的 version / name 字段（顶层键，位于文件开头）。 */
     private static final Pattern VERSION_FIELD =
             Pattern.compile("\"version\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern NAME_FIELD =
+            Pattern.compile("\"name\"\\s*:\\s*\"([^\"]+)\"");
 
     private HarnessOverlay() {
     }
@@ -194,16 +196,16 @@ public final class HarnessOverlay {
      * 会被 {@link #apply} 整包跳过。
      *
      * @param overlayDir 已展开的覆盖层目录
-     * @return 版本号；资产缺失或读不出时返回 null（调用方退回"装 latest"的旧行为）
+     * @return 版本号；资产缺失或读不出时回退 {@link #DEFAULT_TARGET_VERSION}
      */
     public static String targetVersion(File overlayDir) {
         File file = new File(overlayDir, VERSION_NAME);
-        if (!file.isFile()) return null;
+        if (!file.isFile()) return DEFAULT_TARGET_VERSION;
         try {
             String version = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).trim();
-            return version.isEmpty() ? null : version;
+            return version.isEmpty() ? DEFAULT_TARGET_VERSION : version;
         } catch (IOException e) {
-            return null;
+            return DEFAULT_TARGET_VERSION;
         }
     }
 
@@ -214,7 +216,13 @@ public final class HarnessOverlay {
      * @return 版本号；容器里还没装 dsh 时返回 null
      */
     public static String installedHarnessVersion(File rootfsDir) {
-        return installedVersion(new File(rootfsDir, CLI_PACKAGE.replace('/', File.separatorChar)));
+        for (String root : MODULE_ROOTS) {
+            File cli = new File(new File(rootfsDir, root.replace('/', File.separatorChar)),
+                    CLI_PACKAGE_NAME.replace('/', File.separatorChar));
+            String version = installedVersion(cli);
+            if (version != null) return version;
+        }
+        return null;
     }
 
     /** 读取覆盖层清单；没有清单（老版本资产）时返回空表。 */
@@ -237,23 +245,56 @@ public final class HarnessOverlay {
         return packages;
     }
 
-    /** 容器内实际存在该包的所有目录，按 Node 的解析优先级排列。 */
+    /** 容器内实际存在该包的所有目录（顶层、CLI 内嵌及有限深度嵌套），按路径去重。 */
     private static List<File> installedPackageDirs(File rootfsDir, String packageName) {
-        List<File> found = new ArrayList<>();
-        for (String packageRoot : PACKAGE_ROOTS) {
-            File candidate = new File(new File(rootfsDir, packageRoot.replace('/', File.separatorChar)),
-                    packageName.replace('/', File.separatorChar));
-            if (candidate.isDirectory()) found.add(candidate);
+        Set<File> found = new LinkedHashSet<>();
+        String relPkg = packageName.replace('/', File.separatorChar);
+        for (String moduleRoot : MODULE_ROOTS) {
+            File rootDir = new File(rootfsDir, moduleRoot.replace('/', File.separatorChar));
+            addIfPackageDir(found, new File(new File(rootDir, CLI_PACKAGE_NAME.replace('/', File.separatorChar)),
+                    "node_modules/" + relPkg));
+            addIfPackageDir(found, new File(rootDir, relPkg));
+            searchNested(rootDir, packageName, 0, found);
         }
-        return found;
+        return new ArrayList<>(found);
+    }
+
+    private static void addIfPackageDir(Set<File> found, File dir) {
+        if (!dir.isDirectory()) return;
+        try {
+            found.add(dir.getCanonicalFile());
+        } catch (IOException e) {
+            found.add(dir.getAbsoluteFile());
+        }
+    }
+
+    /** 有限深度查找 package.json name 精确匹配目标包名的目录；跳过 .bin 与隐藏目录。 */
+    private static void searchNested(File dir, String packageName, int depth, Set<File> found) {
+        if (depth > SEARCH_MAX_DEPTH || !dir.isDirectory()) return;
+        File[] entries = dir.listFiles();
+        if (entries == null) return;
+        for (File entry : entries) {
+            if (!entry.isDirectory()) continue;
+            String name = entry.getName();
+            if (name.startsWith(".") || name.equals(".bin")) continue;
+            File manifest = new File(entry, "package.json");
+            if (manifest.isFile()
+                    && packageName.equals(readStringField(manifest, NAME_FIELD))) {
+                addIfPackageDir(found, entry);
+            }
+            searchNested(entry, packageName, depth + 1, found);
+        }
     }
 
     /** package.json 声明的版本；读不到时返回 null。 */
     private static String installedVersion(File packageDir) {
-        File manifest = new File(packageDir, "package.json");
+        return readStringField(new File(packageDir, "package.json"), VERSION_FIELD);
+    }
+
+    private static String readStringField(File manifest, Pattern pattern) {
         if (!manifest.isFile()) return null;
         try {
-            Matcher matcher = VERSION_FIELD.matcher(
+            Matcher matcher = pattern.matcher(
                     new String(Files.readAllBytes(manifest.toPath()), StandardCharsets.UTF_8));
             return matcher.find() ? matcher.group(1) : null;
         } catch (IOException e) {

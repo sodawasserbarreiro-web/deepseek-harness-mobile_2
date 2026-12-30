@@ -50,10 +50,11 @@ public class SetupActivity extends Activity implements BootstrapInstaller.Listen
 
         // 顶部标题区
         LinearLayout header = Ui.card(this);
-        TextView title = Ui.title(this, "初始化 Ubuntu 容器");
+        DistroSpec distro = DistroSpec.forId(Prefs.of(this).getDistro());
+        TextView title = Ui.title(this, "初始化 " + distro.getDisplayName() + " 容器");
         header.addView(title);
         TextView hint = Ui.hint(this,
-                "首次启动需要联网下载约 400MB（Ubuntu + 编译工具链 + Node.js + DeepSeek Harness），请保持网络畅通。");
+                "首次启动需要联网下载 " + distro.getDisplayName() + " rootfs、Node.js 与 DeepSeek Harness，请保持网络畅通。");
         LinearLayout.LayoutParams hlp = Ui.matchWrap();
         hlp.topMargin = Ui.dp(this, 8);
         header.addView(hint, hlp);
